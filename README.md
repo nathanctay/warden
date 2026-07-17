@@ -35,21 +35,21 @@ A process is defined once, as a workflow definition:
 
 ```yaml
 name: building_permit
+version: 1
+initial: submitted
+
 states:
   - id: submitted
-    on_enter: [notify_applicant]
     transitions:
       - to: under_review
         requires_role: staff
 
   - id: under_review
-    sla_hours: 72
-    on_sla_breach: escalate_to_supervisor
     transitions:
       - to: needs_correction
-        guard: has_missing_documents
+        requires_role: staff
       - to: approved
-        guard: all_checks_passed
+        requires_role: staff
 
   - id: needs_correction
     transitions:
@@ -64,23 +64,19 @@ Warden loads this, and from then on:
 - **Every transition is checked against the definition.** You can't move a
   case from `submitted` straight to `approved` — the engine doesn't know
   that edge exists, so it rejects the attempt. Illegal transitions leave
-  no event side effects.
-- **Guards gate conditional transitions.** `has_missing_documents` and
-  `all_checks_passed` are registered Go functions; the engine evaluates
-  them against the case's current data before allowing the move. YAML
-  configures *when* those checks apply; new check *kinds* still require a
-  small Go registration (and a deploy).
+  no mutating store side effects.
 - **Role checks gate who can trigger a transition.** `requires_role: staff`
-  is enforced by the engine, not by the caller.
-- **Timed states can escalate on their own.** A case sitting in
-  `under_review` for 72 hours is intended to fire `escalate_to_supervisor`
-  without anyone polling for it (SLA scheduler is a stretch goal).
+  is enforced by the engine. The demo workflow uses staff roles for
+  decisions rather than applicant-writable boolean guards.
+- **Optional guards** are registered Go functions evaluated against
+  **persisted** case data only; data updates are full replaces and are
+  only allowed on unguarded transitions.
+- **Optimistic concurrency:** transitions require `expected_version`.
+- **SLA / `on_enter` are not implemented yet.** Definitions that include
+  those fields are rejected until the scheduler/actions land.
 - **State only changes via an event.** Every transition is appended to an
-  event log (`case_id, from_state, to_state, actor, reason, timestamp`).
-  Current state is a projection of that log — typically a denormalized
-  read model updated in the same transaction as the append, never edited
-  on its own. The log is the audit trail; the projection is for cheap
-  queries.
+  event log. Current state is a projection updated in the same
+  transaction. The log is the audit trail.
 
 Two workflow definitions (a building permit and a business license, say)
 run through the same engine binary with no code differences between them.
@@ -107,24 +103,23 @@ That's the property the project is testing.
                         └────────────────────┘        └──────────────────┘
 ```
 
-One Go module at the repo root; folders are packages, not separate modules:
+One Go module at the repo root; packages live under `internal/`:
 
 - **`cmd/warden/`** — binary entrypoint; wires packages together.
-- **`engine/`** — the state machine core: transition validation, guard
+- **`internal/engine/`** — the state machine core: transition validation, guard
   evaluation, event emission. No knowledge of HTTP or the database.
-- **`store/`** — event persistence and the read-model projection (current
+- **`internal/store/`** — event persistence and the read-model projection (current
   state, per-case history) built from the event log. Backed by SQLite for
   the MVP (zero ops, fine for a single process). The store is behind an
   interface so a PostgreSQL driver can land later without touching the
   engine.
-- **`scheduler/`** — SLA tracking. A single dispatcher goroutine holds a
-  min-heap of deadlines rather than spawning one goroutine per timer, so it
-  stays cheap at scale.
-- **`api/`** — the REST layer: create a case, attempt a transition, fetch a
-  case's history.
-- **`workflows/`** — example workflow definitions (`building_permit.yaml`,
-  `business_license.yaml`) used as fixtures and demos (data, not a Go
-  package unless embedded).
+- **`internal/scheduler/`** — SLA tracking (stretch). A single dispatcher
+  goroutine will hold a min-heap of deadlines rather than spawning one
+  goroutine per timer.
+- **`internal/api/`** — the REST layer: create a case, attempt a transition,
+  fetch a case's history.
+- **`workflows/`** — example workflow definitions (`building_permit.yaml`)
+  used as fixtures and demos (data, not a Go package).
 
 ## Non-goals
 
@@ -141,29 +136,33 @@ One Go module at the repo root; folders are packages, not separate modules:
 
 ## Getting started
 
-**Prerequisites:** Go 1.22+. No separate database server — SQLite is a local file.
+**Prerequisites:** Go 1.25+ (module currently pins `go 1.26.3`; `modernc.org/sqlite` needs ≥1.25). No separate database server — SQLite is a local file.
 
 ```bash
 git clone https://github.com/nathanctay/warden.git
 cd warden
-go run ./cmd/warden --workflows workflows/
+go run ./cmd/warden --workflows workflows --db warden.db
 ```
 
-The server loads every `*.yaml` definition in that directory. Actor identity
-on the API is a trust-the-caller string for now (e.g. `staff:tom`); real
-authentication is out of scope for the MVP.
+Defaults to `127.0.0.1:8080` (loopback only). Actor identity is a
+trust-the-caller string for now (e.g. `staff:tom`). Omit
+`workflow_version` to use the highest loaded version for that name.
 
 ```bash
 # create a case
-curl -X POST localhost:8080/cases \
-  -d '{"workflow": "building_permit", "applicant": "jane@example.com"}'
+curl -s -X POST 127.0.0.1:8080/cases \
+  -H 'Content-Type: application/json' \
+  -d '{"workflow":"building_permit","actor":"applicant:jane","data":{"applicant":"jane@example.com"}}'
 
-# attempt a transition (actor encodes role for MVP role checks)
-curl -X POST localhost:8080/cases/<id>/transition \
-  -d '{"to": "under_review", "actor": "staff:tom"}'
+# transition (expected_version is required)
+curl -s -X POST 127.0.0.1:8080/cases/<id>/transition \
+  -H 'Content-Type: application/json' \
+  -d '{"to":"under_review","actor":"staff:tom","expected_version":1}'
 
-# view full history
-curl localhost:8080/cases/<id>/history
+# get case / history / list (cursor pagination via next_cursor)
+curl -s 127.0.0.1:8080/cases/<id>
+curl -s '127.0.0.1:8080/cases/<id>/history?limit=50'
+curl -s '127.0.0.1:8080/cases?state=under_review&limit=50'
 ```
 
 ## Testing philosophy
@@ -180,11 +179,11 @@ system where "the audit log is wrong" is not an acceptable failure mode.
 
 **MVP**
 
-- [ ] State machine core with guards and role checks
-- [ ] Config loader + definition validation
-- [ ] Event-sourced persistence and case history projection
-- [ ] Basic REST API
-- [ ] One example workflow (`building_permit`)
+- [x] State machine core with guards and role checks
+- [x] Config loader + definition validation
+- [x] Event-sourced persistence and case history projection
+- [x] Basic REST API
+- [x] One example workflow (`building_permit`)
 
 **Stretch**
 

@@ -1,0 +1,220 @@
+# Agent context — Warden
+
+Living notes for agents (and future you) picking up this repo. Prefer this file over rediscovering decisions from chat.
+
+## What this project is
+
+Warden is a config-driven workflow / case-management engine in Go. Process topology lives in YAML; the engine enforces transitions, guards, and roles; persistence is event-sourced (append-only events + current-state projection). Demo target: building-permit-style workflows (GovWell-shaped), not a full BPMN suite.
+
+README is the product brief. This file is the engineering memory.
+
+## Module & layout
+
+- Module: `github.com/nathanctay/warden`
+- One Go module at repo root (not one module per folder)
+- Packages live under `internal/` (binary, not a public library)
+- Data dirs at repo root: `workflows/`, `migrations/`
+
+```text
+cmd/warden/           wires store + engine + api HTTP server
+internal/engine/      state machine (implemented)
+internal/store/       EventStore interface + SQLite impl (implemented)
+internal/scheduler/   SLA timers (stub, stretch)
+internal/api/         REST HTTP (implemented)
+migrations/           ordered *.sql applied by the store
+workflows/            YAML defs (building_permit.yaml)
+```
+
+## Store — decisions that matter
+
+### Contract (`internal/store/store.go`)
+
+- Interface: `CreateCase`, `AppendTransition` return committed `(Case, error)`; `GetCase`, `ListCases`, `History`
+- Sentinels: `ErrNotFound`, `ErrAlreadyExists`, `ErrConflict`, `ErrInvalid`
+- Cases/events pin `Workflow` + `WorkflowVersion` (required `>= 1` on create)
+- `Case.Data` / `Event.Data` are `json.RawMessage` (opaque JSON). Do **not** use `map[string]any`. Empty case Data stores as `{}`.
+- Every event stores a **post-transition data snapshot**. On `AppendTransition`, empty `e.Data` means leave case data unchanged (snapshot copies current); non-empty replaces case data in the same txn.
+- `Event.Actor` must be non-blank (trimmed); otherwise `ErrInvalid`
+- Case `version` on create is forced to **1**; each append does `version + 1` (event count)
+- Writers must use the returned `Case` (store owns timestamps / normalization) — do not re-Get after write for the happy path
+
+### SQLite impl (`internal/store/sqlite.go`)
+
+- Driver: `modernc.org/sqlite` (pure Go, no CGO) — direct `require` in `go.mod`
+- Open via `store.Open(path, migrationsDir)` — path is **only** `:memory:` or a filesystem path (no raw DSNs/`file:` URIs)
+- `buildDSN` constructs a proper `file:` URI with query values so `?` in filenames cannot steal pragmas; empty path is `ErrInvalid`
+- DSN always sets `foreign_keys=1`, `busy_timeout=5000`, `_txlock=immediate`
+- `:memory:` uses a **unique** `file:warden_mem_N?mode=memory&cache=shared` name per Open (independent stores must not share data)
+- On-disk DB files are created/chmod’d to `0600` before open; only exact `:memory:` skips file prep (not a `mode=memory` substring match)
+- `SetMaxOpenConns(1)` is intentional — don’t “optimize” away without revisiting locking
+- `schema_migrations` table is created in Go (not in `001_init.sql`) so bootstrap isn’t chicken-and-egg
+- Migration “already applied?” check runs **inside** the write transaction (after acquiring the lock), not before — avoids concurrent double-apply
+- Timestamps stored as **INTEGER Unix nanoseconds** (not RFC3339 strings — those don’t sort lexicographically)
+- `ListCases` / `History` use keyset cursors; `Limit` must be `1..MaxPageSize` (1000) — API caps lower (100)
+- List SQL builds only active filter predicates (no `? = '' OR …`); `ORDER BY updated_at DESC, id DESC`
+- Store **owns** timestamps via `time.Now` or injectable `SQLiteStore.Now`
+- Event `workflow` always comes from the case row / `c.Workflow`, never trusted from the caller event on write
+- `CreateCase` requires `e.FromState == ""` and `e.ToState == c.State`
+- Events table has triggers blocking UPDATE/DELETE
+- Unique/PK violations detected via `*sqlite.Error` codes 1555 / 2067
+
+### Schema (`migrations/`)
+
+- `001_init.sql`: tables `cases`, `events`; indexes `(case_id)` on events; `(workflow, state)` and `(state, updated_at)` on cases
+- `002_list_index.sql`: `(updated_at, id)` for list ordering
+- Forward-only migrations once a durable DB exists
+
+### What the store does *not* do
+
+- No guard/role evaluation (engine)
+- No HTTP (api)
+- No Postgres driver yet (planned behind same interface)
+
+## Review feedback already applied (2026-07-16)
+
+From an external review of the first SQLite store; we verified claims before adopting:
+
+**Done**
+
+1. Integer nanosecond timestamps + list tiebreaker
+2. FK / busy_timeout / immediate txlock in DSN (not one-shot `PRAGMA` Exec)
+3. Store-stamped time, workflow from DB/case, birth-state invariant, `ErrInvalid`
+4. Structured unique-violation detection
+5. Comment on `SetMaxOpenConns(1)`; `_txlock=immediate` in DSN
+6. `Ping` on open
+7. Error wrapping on CRUD (sentinels still returned bare for `errors.Is`)
+8. `scanCase` helper, empty slices, `var _ EventStore = (*SQLiteStore)(nil)`
+9. Clock injection via `SQLiteStore.Now`
+10. Immutability triggers + `IF NOT EXISTS` on schema objects
+11. `(state, updated_at)` index for future scheduler
+
+**Deferred** — see `TODO.md`
+
+**Explicitly rejected or downgraded from that review**
+
+- Treating caller timestamps / `Event.ID` as a security threat model issue (API is already trust-the-caller for actor)
+- JSON tags on store domain types (use API DTOs instead)
+- `from_state NULL` instead of `''` for now
+- Migration file checksums, conflict-error split — later (list pagination done)
+
+## Second store review (2026-07-16, later)
+
+Verified then applied:
+
+1. `Case.Data` → `json.RawMessage` (large-int preservation)
+2. Migration applied-check moved inside the write txn
+3. Unique in-memory DSN per `Open`
+4. Reject blank `Actor`
+5. Precreate/chmod DB file `0600`
+6. Drop redundant blank import; `go mod tidy` so sqlite is direct
+7. Stub `cmd/warden` unused-var fix so `go test ./...` compiles
+
+Rejected: invented “80% coverage repo requirement” (none in-repo). List pagination landed with the API.
+
+## Third store review (2026-07-16)
+
+Verified and fixed: empty/`?`-containing paths could open the wrong DB and drop pragmas; `mode=memory` substring skipped chmod. Now filesystem-path-only URI construction + reject empty/URI paths; chmod skip only for `:memory:`.
+
+## Store contract for engine (2026-07-16)
+
+Applied before engine work:
+
+1. `workflow_version` on `cases` and `events`
+2. `data` snapshot column on `events`; optional data replace on append
+3. `CreateCase` / `AppendTransition` return committed `Case`
+
+## Engine (`internal/engine`)
+
+Implemented MVP state machine.
+
+### Layout
+
+- `load.go` / `definition.go` — strict YAML (`KnownFields`) + structural validation
+- `guards.go` / `demoguards.go` — registry; `DemoGuards()` is empty (approval is role-only)
+- `actor.go` — `role:id` parsing
+- `engine.go` — `New`, `CreateCase`, `Transition`
+- `errors.go` — sentinels including `ErrOperational` (guard failures; cause text in `Error()`, not unwrap chain)
+- Depends on narrow `caseStore` (`CreateCase` / `AppendTransition` / `GetCase`), not full `EventStore`
+
+### Definition rules (MVP)
+
+- Required: `name`, `version` (>=1), `initial`, `states`
+- Optional: `create_requires_role` (default: any non-blank actor may create)
+- Unsupported fields (`on_enter`, `sla_hours`, `on_sla_breach`, …) rejected by strict decode
+- No self-transitions; no duplicate `to` in one state; non-terminal must have transitions; terminal none
+- Unreachable states rejected; names trimmed, case-sensitive
+- `LoadDir` / `LoadFile` = parse + structural validate only
+- `New(store, defs, guards, ids)` binds guards, fails on missing guard names, freezes compiled defs
+
+### Runtime behavior
+
+- Case IDs from injected `IDGenerator` (default UUID)
+- Cases pin `(workflow, workflow_version)` at create
+- **CreateCase** only allows the **highest loaded version** per workflow name (older versions stay loaded for existing cases)
+- Missing loaded definition for a case → `ErrUnavailableDefinition` (not plain 404)
+- Role failure → `ErrForbidden`; guard false → `ErrDenied`; guard error → `ErrOperational` (not Denied; underlying sentinels not in `errors.Is` chain)
+- Illegal edge / terminal → `ErrIllegalTransition` (no mutating store call)
+- **Guards see persisted `Current` data only.** `TransitionInput.Data` is a full JSON replace and is **rejected on guarded transitions** (`ErrInvalid`). Unguarded edges may update data (e.g. resubmit).
+- `GuardContext` exposes `Current` + optional `ProposedData` (informational); slices are cloned before guard runs
+- Malformed JSON in create/transition data → `ErrInvalid` before guards/store
+- YAML files must be a single document (extra `---` docs rejected)
+
+### Demo workflow
+
+`workflows/building_permit.yaml` + empty `DemoGuards()`. Approval is staff role only (no applicant-writable guard flags).
+
+### Not in engine MVP
+
+- Executing `on_enter` / SLA (rejected in YAML until implemented)
+
+## API (`internal/api`)
+
+Thin stdlib `net/http` server.
+
+| Method | Path | Handler |
+|--------|------|---------|
+| POST | `/cases` | engine.CreateCase (`workflow_version` optional → active) |
+| GET | `/cases` | store.ListCases (`workflow`, `state`, `limit`, `cursor`) |
+| GET | `/cases/{id}` | store.GetCase |
+| POST | `/cases/{id}/transition` | engine.Transition (`expected_version` required) |
+| GET | `/cases/{id}/history` | store.History (`limit`, `cursor` = after event id) |
+
+- List/history return `{ "items": [...], "next_cursor": "..." }`
+- Body capped (`MaxBytesReader` 1 MiB); engine caps actor/reason/data sizes
+- Trailing JSON rejected; 500 responses sanitized (details logged server-side)
+- Snake_case DTOs; status: 404 / 409 / 403 / 400 / generic 500 (`ErrOperational` → 500)
+
+## Later reviews (API polish)
+
+Applied: guard failures no longer unwrap store sentinels into 404; store `MaxPageSize`; Go version docs; list index + dynamic WHERE; README/AGENTCONTEXT accuracy.
+
+### cmd/warden
+
+- Default addr **`127.0.0.1:8080`** (loopback)
+- `http.Server` timeouts + graceful shutdown on SIGINT/SIGTERM
+- `run() error` so `defer store.Close()` always runs
+- Flags: `--workflows`, `--db`, `--migrations`, `--addr`
+
+### Demo trust model
+
+`building_permit` approval is **staff role only** (no applicant-writable guard flags).
+
+## Scheduler status
+
+Stretch — not started.
+
+## Commands
+
+```bash
+go test ./... -count=1
+go run ./cmd/warden --workflows workflows --db warden.db
+```
+
+## Working agreements with the human
+
+- Advisor-first unless asked to implement
+- Don’t over-comment code; this file and README hold explanations
+- Don’t commit unless asked
+- One module; packages under `internal/`; `cmd/warden` is the only `package main`
+- SQLite for MVP; Postgres later behind `EventStore`
+- Keep `TODO.md` for deferred work; update **this file** when you make durable decisions or finish meaningful chunks of work
