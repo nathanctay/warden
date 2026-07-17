@@ -1,8 +1,11 @@
 package scheduler_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -50,10 +53,12 @@ func TestCancelBeforeFire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = s.Arm(scheduler.Timer{
+	if err := s.Arm(scheduler.Timer{
 		CaseID: "c1", State: "s", CaseVersion: 1,
 		EnteredAt: now, Deadline: now.Add(-time.Second), Target: "t",
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	s.Cancel("c1")
 	s.Start()
 	defer stopSched(t, s)
@@ -87,10 +92,12 @@ func TestGenerationDiscardAfterReplace(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	_ = s.Arm(scheduler.Timer{
+	if err := s.Arm(scheduler.Timer{
 		CaseID: "c1", State: "s", CaseVersion: 1,
 		EnteredAt: now, Deadline: now.Add(-time.Second), Target: "t",
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	s.Start()
 
 	select {
@@ -99,10 +106,12 @@ func TestGenerationDiscardAfterReplace(t *testing.T) {
 		t.Fatal("handler did not start")
 	}
 	// Replace while first handler runs — queued/new work for gen1 must not re-fire.
-	_ = s.Arm(scheduler.Timer{
+	if err := s.Arm(scheduler.Timer{
 		CaseID: "c1", State: "s", CaseVersion: 2,
 		EnteredAt: now, Deadline: now.Add(time.Hour), Target: "t",
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	close(release)
 	stopSched(t, s)
 
@@ -137,10 +146,12 @@ func TestRetryUsesNextAttemptAt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = s.Arm(scheduler.Timer{
+	if err := s.Arm(scheduler.Timer{
 		CaseID: "c1", State: "s", CaseVersion: 1,
 		EnteredAt: now, Deadline: now.Add(-time.Second), Target: "t",
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	s.Start()
 	defer stopSched(t, s)
 
@@ -157,42 +168,118 @@ func TestRetryUsesNextAttemptAt(t *testing.T) {
 	t.Fatalf("attempts=%d", attempts.Load())
 }
 
-func TestQueueFullKeepsTimers(t *testing.T) {
-	var fired atomic.Int32
-	block := make(chan struct{})
-	release := make(chan struct{})
+func TestQueueSaturationKeepsTimerAndRateLimitsDiagnostic(t *testing.T) {
+	now := time.Date(2026, time.July, 17, 12, 0, 0, 0, time.UTC)
+	var clockNanos atomic.Int64
+	clockNanos.Store(now.UnixNano())
+	clock := func() time.Time { return time.Unix(0, clockNanos.Load()) }
+
+	waiter := &controlledWait{
+		ch:     make(chan time.Time),
+		resets: make(chan time.Duration),
+	}
+	waitCreated := make(chan struct{})
+	blockedStarted := make(chan struct{})
+	queuedStarted := make(chan struct{})
+	saturatedStarted := make(chan struct{})
+	releaseBlocked := make(chan struct{})
+	var logs lockedBuffer
+
 	s, err := scheduler.New(scheduler.Options{
+		Clock:     clock,
 		QueueSize: 1,
 		Workers:   1,
-		Handler: func(ctx context.Context, tim scheduler.Timer) scheduler.Result {
-			if fired.Add(1) == 1 {
-				close(block)
-				<-release
+		NewWaitTimer: func(time.Duration) scheduler.WaitTimer {
+			close(waitCreated)
+			return waiter
+		},
+		Handler: func(_ context.Context, tim scheduler.Timer) scheduler.Result {
+			switch tim.CaseID {
+			case "blocked":
+				close(blockedStarted)
+				<-releaseBlocked
+			case "queued":
+				close(queuedStarted)
+			case "saturated":
+				close(saturatedStarted)
 			}
 			return scheduler.Done()
 		},
-		MinBackoff: 5 * time.Millisecond,
+		MinBackoff: time.Second,
+		Logger:     log.New(&logs, "", 0),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
-	for i := 1; i <= 3; i++ {
-		id := string(rune('a' + i - 1))
-		_ = s.Arm(scheduler.Timer{
-			CaseID: id, State: "s", CaseVersion: 1,
-			EnteredAt: now, Deadline: now.Add(-time.Second), Target: "t",
-		})
+	if err := s.Arm(scheduler.Timer{
+		CaseID: "blocked", State: "s", CaseVersion: 1,
+		EnteredAt: now, Deadline: now.Add(-time.Second), Target: "t",
+	}); err != nil {
+		t.Fatal(err)
 	}
 	s.Start()
-	select {
-	case <-block:
-	case <-time.After(2 * time.Second):
-		t.Fatal("blocked")
+	awaitSignal(t, waitCreated, "wait timer creation")
+	awaitReset(t, waiter)
+	fireWait(t, waiter, clock())
+	awaitReset(t, waiter)
+	awaitSignal(t, blockedStarted, "blocked handler start")
+
+	if err := s.Arm(scheduler.Timer{
+		CaseID: "queued", State: "s", CaseVersion: 1,
+		EnteredAt: now, Deadline: now.Add(-time.Second), Target: "t",
+	}); err != nil {
+		t.Fatal(err)
 	}
-	close(release)
-	waitUntil(t, 2*time.Second, func() bool { return fired.Load() == 3 })
+	awaitReset(t, waiter)
+	fireWait(t, waiter, clock())
+	awaitReset(t, waiter)
+
+	if err := s.Arm(scheduler.Timer{
+		CaseID: "saturated", State: "s", CaseVersion: 1,
+		EnteredAt: now, Deadline: now.Add(-time.Second), Target: "t",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	awaitReset(t, waiter)
+
+	for attempt := 1; attempt <= 10; attempt++ {
+		if attempt > 1 {
+			clockNanos.Add(int64(time.Second))
+		}
+		fireWait(t, waiter, clock())
+		awaitReset(t, waiter)
+		awaitReset(t, waiter)
+	}
+
+	close(releaseBlocked)
+	awaitSignal(t, queuedStarted, "queued handler start")
+	clockNanos.Add(int64(time.Second))
+	fireWait(t, waiter, clock())
+	awaitReset(t, waiter)
+	awaitSignal(t, saturatedStarted, "saturated handler start")
 	stopSched(t, s)
+
+	got := logs.String()
+	if count := strings.Count(got, "scheduler: worker queue saturated"); count != 5 {
+		t.Fatalf("saturation diagnostic count = %d, want 5; logs=%q", count, got)
+	}
+	for _, want := range []string{
+		"capacity=1",
+		"case=saturated",
+		"deadline_lag=1s",
+		"saturation=1",
+		"saturation=2",
+		"saturation=3",
+		"saturation=4",
+		"saturation=8",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("saturation logs = %q, want %q", got, want)
+		}
+	}
+	if strings.Contains(got, "deadline_lag=-") {
+		t.Fatalf("saturation logs contain negative deadline lag: %q", got)
+	}
 }
 
 func TestEqualDeadlineOrder(t *testing.T) {
@@ -212,8 +299,12 @@ func TestEqualDeadlineOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := now.Add(-time.Second)
-	_ = s.Arm(scheduler.Timer{CaseID: "b", State: "s", CaseVersion: 1, EnteredAt: now, Deadline: deadline, Target: "t"})
-	_ = s.Arm(scheduler.Timer{CaseID: "a", State: "s", CaseVersion: 1, EnteredAt: now, Deadline: deadline, Target: "t"})
+	if err := s.Arm(scheduler.Timer{CaseID: "b", State: "s", CaseVersion: 1, EnteredAt: now, Deadline: deadline, Target: "t"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Arm(scheduler.Timer{CaseID: "a", State: "s", CaseVersion: 1, EnteredAt: now, Deadline: deadline, Target: "t"}); err != nil {
+		t.Fatal(err)
+	}
 	s.Start()
 	waitUntil(t, 2*time.Second, func() bool {
 		mu.Lock()
@@ -243,10 +334,12 @@ func TestStopCancelsHandlerContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	_ = s.Arm(scheduler.Timer{
+	if err := s.Arm(scheduler.Timer{
 		CaseID: "c1", State: "s", CaseVersion: 1,
 		EnteredAt: now, Deadline: now.Add(-time.Second), Target: "t",
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	s.Start()
 	select {
 	case <-started:
@@ -273,10 +366,12 @@ func TestStopIdempotentAfterTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	_ = s.Arm(scheduler.Timer{
+	if err := s.Arm(scheduler.Timer{
 		CaseID: "c1", State: "s", CaseVersion: 1,
 		EnteredAt: now, Deadline: now.Add(-time.Second), Target: "t",
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	s.Start()
 	<-started
 
@@ -331,6 +426,126 @@ func TestNewDoesNotLeakWorkersWithoutStart(t *testing.T) {
 	stopSched(t, s)
 }
 
+func TestRetryAndPermanentDiagnosticsUseInjectedLogger(t *testing.T) {
+	t.Run("retry", func(t *testing.T) {
+		var logs lockedBuffer
+		var attempts atomic.Int32
+		s, err := scheduler.New(scheduler.Options{
+			Handler: func(context.Context, scheduler.Timer) scheduler.Result {
+				if attempts.Add(1) == 1 {
+					return scheduler.Retry(errors.New("temporary backend failure"))
+				}
+				return scheduler.Done()
+			},
+			MinBackoff: time.Millisecond,
+			MaxBackoff: time.Millisecond,
+			Logger:     log.New(&logs, "", 0),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		armDueTimer(t, s, "retry-case")
+		s.Start()
+		waitUntil(t, 2*time.Second, func() bool { return attempts.Load() >= 2 })
+		stopSched(t, s)
+
+		got := logs.String()
+		if !strings.Contains(got, "scheduler: retry breach case=retry-case") ||
+			!strings.Contains(got, "attempt=1: temporary backend failure") {
+			t.Fatalf("retry log = %q, want timer context and cause", got)
+		}
+	})
+
+	t.Run("permanent", func(t *testing.T) {
+		var logs lockedBuffer
+		s, err := scheduler.New(scheduler.Options{
+			Handler: func(context.Context, scheduler.Timer) scheduler.Result {
+				return scheduler.Permanent(errors.New("invalid pinned workflow"))
+			},
+			Logger: log.New(&logs, "", 0),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		armDueTimer(t, s, "permanent-case")
+		s.Start()
+		waitUntil(t, 2*time.Second, func() bool {
+			return strings.Contains(logs.String(), "scheduler: permanent breach failure case=permanent-case")
+		})
+		stopSched(t, s)
+
+		if got := logs.String(); !strings.Contains(got, "invalid pinned workflow") {
+			t.Fatalf("permanent log = %q, want cause", got)
+		}
+	})
+}
+
+func TestNilLoggerDoesNotUsePackageGlobalLogger(t *testing.T) {
+	var globalLogs bytes.Buffer
+	previousOutput := log.Writer()
+	previousFlags := log.Flags()
+	previousPrefix := log.Prefix()
+	log.SetOutput(&globalLogs)
+	log.SetFlags(0)
+	log.SetPrefix("")
+	t.Cleanup(func() {
+		log.SetOutput(previousOutput)
+		log.SetFlags(previousFlags)
+		log.SetPrefix(previousPrefix)
+	})
+
+	var attempts atomic.Int32
+	s, err := scheduler.New(scheduler.Options{
+		Handler: func(context.Context, scheduler.Timer) scheduler.Result {
+			if attempts.Add(1) == 1 {
+				return scheduler.Retry(errors.New("temporary backend failure"))
+			}
+			return scheduler.Done()
+		},
+		MinBackoff: time.Millisecond,
+		MaxBackoff: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	armDueTimer(t, s, "nil-logger-case")
+	s.Start()
+	waitUntil(t, 2*time.Second, func() bool { return attempts.Load() >= 2 })
+	stopSched(t, s)
+
+	if got := globalLogs.String(); got != "" {
+		t.Fatalf("package-global logger output = %q, want none", got)
+	}
+}
+
+func armDueTimer(t *testing.T, s *scheduler.Scheduler, caseID string) {
+	t.Helper()
+	now := time.Now()
+	if err := s.Arm(scheduler.Timer{
+		CaseID: caseID, State: "under_review", CaseVersion: 2,
+		EnteredAt: now.Add(-time.Hour), Deadline: now.Add(-time.Second), Target: "escalated",
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
 func stopSched(t *testing.T, s *scheduler.Scheduler) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -350,4 +565,119 @@ func waitUntil(t *testing.T, d time.Duration, ok func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("timeout")
+}
+
+func TestWaitTimerRetunesAndStops(t *testing.T) {
+	now := time.Date(2026, time.July, 17, 12, 0, 0, 0, time.UTC)
+	waiter := &controlledWait{
+		ch:     make(chan time.Time),
+		resets: make(chan time.Duration),
+	}
+	created := make(chan time.Duration, 1)
+	s, err := scheduler.New(scheduler.Options{
+		Clock: func() time.Time { return now },
+		NewWaitTimer: func(d time.Duration) scheduler.WaitTimer {
+			created <- d
+			return waiter
+		},
+		Handler: func(context.Context, scheduler.Timer) scheduler.Result {
+			return scheduler.Done()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Arm(scheduler.Timer{
+		CaseID: "c1", State: "s", CaseVersion: 1,
+		EnteredAt: now, Deadline: now.Add(time.Hour), Target: "t",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.Start()
+	select {
+	case d := <-created:
+		if d != time.Hour {
+			t.Fatalf("initial wait = %v, want %v", d, time.Hour)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WaitTimer not created")
+	}
+	if d := awaitReset(t, waiter); d != time.Hour {
+		t.Fatalf("active timer reset = %v, want %v", d, time.Hour)
+	}
+
+	if err := s.Arm(scheduler.Timer{
+		CaseID: "c1", State: "s", CaseVersion: 2,
+		EnteredAt: now, Deadline: now.Add(-time.Second), Target: "t",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if d := awaitReset(t, waiter); d != 0 {
+		t.Fatalf("earlier re-arm reset = %v, want 0", d)
+	}
+
+	if err := s.Arm(scheduler.Timer{
+		CaseID: "c1", State: "s", CaseVersion: 3,
+		EnteredAt: now, Deadline: now.Add(2 * time.Hour), Target: "t",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if d := awaitReset(t, waiter); d != 2*time.Hour {
+		t.Fatalf("later re-arm reset = %v, want %v", d, 2*time.Hour)
+	}
+
+	s.Cancel("c1")
+	if d := awaitReset(t, waiter); d != time.Hour {
+		t.Fatalf("active cancel reset = %v, want %v", d, time.Hour)
+	}
+
+	stopSched(t, s)
+	if stops := waiter.stops.Load(); stops != 1 {
+		t.Fatalf("controlled timer stops = %d, want 1", stops)
+	}
+}
+
+type controlledWait struct {
+	ch     chan time.Time
+	resets chan time.Duration
+	stops  atomic.Int32
+}
+
+func (c *controlledWait) C() <-chan time.Time { return c.ch }
+func (c *controlledWait) Stop() bool {
+	c.stops.Add(1)
+	return true
+}
+func (c *controlledWait) Reset(d time.Duration) bool {
+	c.resets <- d
+	return true
+}
+
+func fireWait(t *testing.T, waiter *controlledWait, now time.Time) {
+	t.Helper()
+	select {
+	case waiter.ch <- now:
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not wait on the controlled timer")
+	}
+}
+
+func awaitReset(t *testing.T, waiter *controlledWait) time.Duration {
+	t.Helper()
+	select {
+	case d := <-waiter.resets:
+		return d
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not reset the controlled timer")
+		return 0
+	}
+}
+
+func awaitSignal(t *testing.T, signal <-chan struct{}, name string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for %s", name)
+	}
 }

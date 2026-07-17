@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -52,13 +53,13 @@ func TestSLABreachScenario(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng, err = engine.New(st, defs, engine.DemoGuards(), fixedIDs("sla1"), &testReconciler{sched: sched})
+	eng, err = engine.New(st, defs, engine.DemoGuards(), fixedIDs("sla1"), &testReconciler{sched: sched}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 1, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -116,13 +117,13 @@ func TestStaleVersionFenceOnReentry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng, err = engine.New(st, defs, engine.DemoGuards(), fixedIDs("sla2"), &testReconciler{sched: sched})
+	eng, err = engine.New(st, defs, engine.DemoGuards(), fixedIDs("sla2"), &testReconciler{sched: sched}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 1, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -167,7 +168,7 @@ func TestBreachTargetMustMatchPinnedSLA(t *testing.T) {
 	eng := newTestEngineWithStore(t, st, fixedIDs("sla3"))
 
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 1, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -189,6 +190,37 @@ func TestBreachTargetMustMatchPinnedSLA(t *testing.T) {
 	}
 	if got.State != "under_review" {
 		t.Fatalf("state=%s", got.State)
+	}
+}
+
+func TestApplySLABreachRejectsOversizedIdentifiersBeforeCaseLoad(t *testing.T) {
+	tests := []struct {
+		name   string
+		caseID string
+		state  string
+		target string
+	}{
+		{name: "case id", caseID: strings.Repeat("c", 129), state: "under_review", target: "escalated"},
+		{name: "state", caseID: "sla-bounds", state: strings.Repeat("s", 129), target: "escalated"},
+		{name: "target", caseID: "sla-bounds", state: "under_review", target: strings.Repeat("t", 129)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := &recordingCaseStore{current: store.Case{
+				ID: "sla-bounds", Workflow: "building_permit", WorkflowVersion: 2,
+				State: "under_review", Version: 2,
+			}}
+			eng := newRecordingTestEngine(t, st, fixedIDs("unused"))
+
+			err := eng.ApplySLABreach(context.Background(), tt.caseID, tt.state, 2, tt.target)
+			if !errors.Is(err, engine.ErrInvalid) {
+				t.Fatalf("ApplySLABreach() error = %v, want ErrInvalid", err)
+			}
+			if st.getCalls != 0 || st.createCalls != 0 || st.appendCalls != 0 {
+				t.Fatalf("store calls after invalid SLA identifiers: %+v", st)
+			}
+		})
 	}
 }
 
@@ -226,13 +258,13 @@ func TestSchedulerGenerationKeepsCurrentTimer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng, err = engine.New(st, defs, engine.DemoGuards(), fixedIDs("sla4"), &testReconciler{sched: sched})
+	eng, err = engine.New(st, defs, engine.DemoGuards(), fixedIDs("sla4"), &testReconciler{sched: sched}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 1, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
 	})
 	if err != nil {
 		t.Fatal(err)

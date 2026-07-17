@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"sync"
 	"time"
@@ -51,11 +52,14 @@ type Timer struct {
 	generation    uint64
 	nextAttemptAt time.Time
 	attempt       int
+	saturations   int
 	index         int // heap index; -1 when not in heap
 }
 
 // Handler runs off the dispatcher loop. It must be safe for concurrent calls
-// up to the worker pool size. ctx is canceled when the scheduler stops.
+// up to the worker pool size. ctx is canceled when the scheduler stops. A Handler
+// must not synchronously call Scheduler.Stop, because Stop waits for all in-flight
+// handlers, including its caller. A Handler may initiate Stop from another goroutine.
 type Handler func(ctx context.Context, t Timer) Result
 
 // WaitTimer is a cancelable sleeper (typically *time.Timer).
@@ -147,20 +151,26 @@ func New(opts Options) (*Scheduler, error) {
 	if opts.NewWaitTimer == nil {
 		opts.NewWaitTimer = defaultNewWaitTimer
 	}
-	if opts.QueueSize <= 0 {
+	if opts.QueueSize < 0 || opts.Workers < 0 || opts.MinBackoff < 0 || opts.MaxBackoff < 0 {
+		return nil, fmt.Errorf("%w: queue size, workers, and backoffs must be >= 0", ErrInvalid)
+	}
+	if opts.QueueSize == 0 {
 		opts.QueueSize = 16
 	}
-	if opts.Workers <= 0 {
+	if opts.Workers == 0 {
 		opts.Workers = 1
 	}
-	if opts.MinBackoff <= 0 {
+	if opts.MinBackoff == 0 {
 		opts.MinBackoff = 100 * time.Millisecond
 	}
-	if opts.MaxBackoff <= 0 {
+	if opts.MaxBackoff == 0 {
 		opts.MaxBackoff = 30 * time.Second
 	}
+	if opts.MinBackoff > opts.MaxBackoff {
+		return nil, fmt.Errorf("%w: MinBackoff must be <= MaxBackoff", ErrInvalid)
+	}
 	if opts.Logger == nil {
-		opts.Logger = log.Default()
+		opts.Logger = log.New(io.Discard, "", 0)
 	}
 	return &Scheduler{
 		handler:    opts.Handler,
@@ -187,6 +197,8 @@ func (s *Scheduler) Arm(t Timer) error {
 		return fmt.Errorf("%w: deadline required", ErrInvalid)
 	}
 
+	now := s.clock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopped {
@@ -195,7 +207,6 @@ func (s *Scheduler) Arm(t Timer) error {
 
 	s.gen++
 	gen := s.gen
-	now := s.clock()
 	next := t.Deadline
 	if next.Before(now) {
 		next = now
@@ -261,7 +272,8 @@ func (s *Scheduler) Start() {
 
 // Stop cancels the run context, stops dispatching, discards queued work, and waits
 // for in-flight handlers (bounded by ctx). Idempotent: every caller waits on the
-// same completion signal (or their own context).
+// same completion signal (or their own context). A Handler must not call Stop
+// synchronously; it may initiate Stop from another goroutine.
 func (s *Scheduler) Stop(ctx context.Context) error {
 	s.stopOnce.Do(func() {
 		s.mu.Lock()
@@ -327,18 +339,21 @@ func (s *Scheduler) loop() {
 			s.mu.Unlock()
 			return
 		}
-		var wait time.Duration
-		if len(s.heap) == 0 {
-			wait = time.Hour
-		} else {
-			next := s.heap[0].nextAttemptAt
-			now := s.clock()
-			wait = next.Sub(now)
+		var nextAttempt time.Time
+		hasNext := false
+		if len(s.heap) > 0 {
+			nextAttempt = s.heap[0].nextAttemptAt
+			hasNext = true
+		}
+		s.mu.Unlock()
+
+		wait := time.Hour
+		if hasNext {
+			wait = nextAttempt.Sub(s.clock())
 			if wait < 0 {
 				wait = 0
 			}
 		}
-		s.mu.Unlock()
 
 		if wt == nil {
 			wt = s.newWait(wait)
@@ -378,14 +393,28 @@ func (s *Scheduler) dispatchDue() {
 		case s.jobs <- job{timer: jobTimer}:
 		default:
 			// Queue full: keep tracked, retry soon without dropping.
+			retryAt := s.clock().Add(s.minBackoff)
+			deadlineLag := now.Sub(jobTimer.Deadline)
+			if deadlineLag < 0 {
+				deadlineLag = 0
+			}
+			var saturation int
+			shouldLog := false
 			s.mu.Lock()
 			cur, ok := s.timers[jobTimer.CaseID]
 			if ok && cur.generation == jobTimer.generation {
-				cur.nextAttemptAt = s.clock().Add(s.minBackoff)
+				cur.saturations++
+				saturation = cur.saturations
+				shouldLog = shouldLogRetry(saturation)
+				cur.nextAttemptAt = retryAt
 				heap.Push(&s.heap, cur)
 				s.signalWakeLocked()
 			}
 			s.mu.Unlock()
+			if shouldLog {
+				s.log.Printf("scheduler: worker queue saturated capacity=%d case=%s deadline_lag=%s saturation=%d",
+					cap(s.jobs), jobTimer.CaseID, deadlineLag, saturation)
+			}
 			return
 		}
 	}
@@ -440,7 +469,14 @@ func (s *Scheduler) worker() {
 				caseID, state, target, version, cause := t.CaseID, t.State, t.Target, t.CaseVersion, result.Err
 				shouldLog := shouldLogRetry(attempt)
 				backoff := s.backoff(attempt)
-				cur.nextAttemptAt = s.clock().Add(backoff)
+				s.mu.Unlock()
+				nextAt := s.clock().Add(backoff)
+				s.mu.Lock()
+				cur, ok = s.timers[t.CaseID]
+				if !ok || cur.generation != t.generation || s.stopping {
+					break
+				}
+				cur.nextAttemptAt = nextAt
 				heap.Push(&s.heap, cur)
 				s.signalWakeLocked()
 				if shouldLog {

@@ -22,7 +22,7 @@ type workflowDTO struct {
 type stateDTO struct {
 	ID          string          `yaml:"id"`
 	Terminal    bool            `yaml:"terminal"`
-	SLAHours    int             `yaml:"sla_hours"`
+	SLAHours    *int            `yaml:"sla_hours"`
 	OnSLABreach *slaBreachDTO   `yaml:"on_sla_breach"`
 	Transitions []transitionDTO `yaml:"transitions"`
 }
@@ -79,14 +79,14 @@ func LoadFile(path string) (Definition, error) {
 
 	var dto workflowDTO
 	if err := dec.Decode(&dto); err != nil {
-		return Definition{}, fmt.Errorf("engine: decode %s: %w", path, err)
+		return Definition{}, fmt.Errorf("engine: decode %s: %w: %w", path, err, ErrInvalid)
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		if err == nil {
 			return Definition{}, fmt.Errorf("engine: decode %s: multiple YAML documents are not allowed: %w", path, ErrInvalid)
 		}
-		return Definition{}, fmt.Errorf("engine: decode %s: %w", path, err)
+		return Definition{}, fmt.Errorf("engine: decode %s: %w: %w", path, err, ErrInvalid)
 	}
 
 	def := Definition{
@@ -100,11 +100,18 @@ func LoadFile(path string) (Definition, error) {
 		st := StateDef{
 			ID:          s.ID,
 			Terminal:    s.Terminal,
-			SLAHours:    s.SLAHours,
 			Transitions: make([]TransitionDef, len(s.Transitions)),
 		}
-		if s.OnSLABreach != nil {
-			st.SLABreachTo = s.OnSLABreach.To
+		hoursPresent := s.SLAHours != nil
+		breachPresent := s.OnSLABreach != nil
+		if hoursPresent || breachPresent {
+			st.HasSLA = true
+			if hoursPresent {
+				st.SLAHours = *s.SLAHours
+			}
+			if breachPresent {
+				st.SLABreachTo = s.OnSLABreach.To
+			}
 		}
 		for j, t := range s.Transitions {
 			st.Transitions[j] = TransitionDef{

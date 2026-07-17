@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"strings"
 
 	"github.com/google/uuid"
@@ -36,6 +38,7 @@ type Engine struct {
 	defs         map[string]*workflow
 	createActive map[string]int // workflow name → highest loaded version (only version allowed for CreateCase)
 	reconciler   CommitReconciler
+	logger       *log.Logger
 }
 
 type workflow struct {
@@ -79,7 +82,7 @@ type TransitionInput struct {
 	ExpectedVersion int
 }
 
-func New(s caseStore, defs []Definition, guards *GuardRegistry, ids IDGenerator, rec CommitReconciler) (*Engine, error) {
+func New(s caseStore, defs []Definition, guards *GuardRegistry, ids IDGenerator, rec CommitReconciler, logger *log.Logger) (*Engine, error) {
 	if s == nil {
 		return nil, fmt.Errorf("engine: store is required: %w", ErrInvalid)
 	}
@@ -88,6 +91,9 @@ func New(s caseStore, defs []Definition, guards *GuardRegistry, ids IDGenerator,
 	}
 	if ids == nil {
 		ids = UUIDGenerator
+	}
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
 	}
 	if len(defs) == 0 {
 		return nil, fmt.Errorf("engine: at least one workflow definition is required: %w", ErrInvalid)
@@ -115,7 +121,10 @@ func New(s caseStore, defs []Definition, guards *GuardRegistry, ids IDGenerator,
 		}
 	}
 
-	return &Engine{store: s, ids: ids, defs: compiled, createActive: createActive, reconciler: rec}, nil
+	return &Engine{
+		store: s, ids: ids, defs: compiled, createActive: createActive,
+		reconciler: rec, logger: logger,
+	}, nil
 }
 
 func compileWorkflow(def Definition, guards map[string]GuardFunc) (*workflow, error) {
@@ -132,7 +141,7 @@ func compileWorkflow(def Definition, guards map[string]GuardFunc) (*workflow, er
 			terminal:    sdef.Terminal,
 			transitions: make(map[string]*transition, len(sdef.Transitions)),
 		}
-		if sdef.SLAHours > 0 {
+		if sdef.HasSLA {
 			st.sla = &SLASpec{
 				Hours:    sdef.SLAHours,
 				Target:   sdef.SLABreachTo,
@@ -159,23 +168,30 @@ func compileWorkflow(def Definition, guards map[string]GuardFunc) (*workflow, er
 }
 
 const (
-	maxActorLen  = 128
-	maxReasonLen = 1024
-	maxDataBytes = 64 << 10 // 64 KiB
+	maxActorLen     = 128
+	maxRoleLen      = 64
+	maxReasonLen    = 1024
+	maxDataBytes    = 64 << 10 // 64 KiB
+	maxWorkflowLen  = 128
+	maxCaseIDLen    = 128
+	maxStateNameLen = 128
 )
 
 func (e *Engine) CreateCase(ctx context.Context, in CreateCaseInput) (store.Case, error) {
+	if err := validateWorkflowName(in.Workflow); err != nil {
+		return store.Case{}, err
+	}
+	if err := validateActorReasonSizes(in.Actor, ""); err != nil {
+		return store.Case{}, err
+	}
 	actor, err := ParseActor(in.Actor)
 	if err != nil {
 		return store.Case{}, err
 	}
-	if err := validateOptionalJSON(in.Data); err != nil {
-		return store.Case{}, err
-	}
-	if err := validateActorReasonSizes(actor.Raw, ""); err != nil {
-		return store.Case{}, err
-	}
 	if err := validateDataSize(in.Data); err != nil {
+		return store.Case{}, err
+	}
+	if err := validateOptionalJSON(in.Data); err != nil {
 		return store.Case{}, err
 	}
 
@@ -191,8 +207,8 @@ func (e *Engine) CreateCase(ctx context.Context, in CreateCaseInput) (store.Case
 	}
 
 	id := e.ids()
-	if id == "" {
-		return store.Case{}, fmt.Errorf("engine: id generator returned empty id: %w", ErrInvalid)
+	if err := validateCaseID(id); err != nil {
+		return store.Case{}, fmt.Errorf("engine: id generator returned invalid id: %w", ErrInvalid)
 	}
 
 	c := store.Case{
@@ -216,20 +232,26 @@ func (e *Engine) CreateCase(ctx context.Context, in CreateCaseInput) (store.Case
 }
 
 func (e *Engine) Transition(ctx context.Context, in TransitionInput) (store.Case, error) {
-	if in.CaseID == "" || in.To == "" || in.ExpectedVersion < 1 {
+	if err := validateCaseID(in.CaseID); err != nil {
+		return store.Case{}, err
+	}
+	if err := validateStateName(in.To); err != nil {
+		return store.Case{}, fmt.Errorf("engine: transition to: %w", err)
+	}
+	if in.ExpectedVersion < 1 {
 		return store.Case{}, fmt.Errorf("engine: transition: %w", ErrInvalid)
+	}
+	if err := validateActorReasonSizes(in.Actor, in.Reason); err != nil {
+		return store.Case{}, err
 	}
 	actor, err := ParseActor(in.Actor)
 	if err != nil {
 		return store.Case{}, err
 	}
-	if err := validateOptionalJSON(in.Data); err != nil {
-		return store.Case{}, err
-	}
-	if err := validateActorReasonSizes(actor.Raw, in.Reason); err != nil {
-		return store.Case{}, err
-	}
 	if err := validateDataSize(in.Data); err != nil {
+		return store.Case{}, err
+	}
+	if err := validateOptionalJSON(in.Data); err != nil {
 		return store.Case{}, err
 	}
 
@@ -312,8 +334,8 @@ func (e *Engine) reconcile(c store.Case) {
 	}
 	spec, err := e.ResolveSLA(c)
 	if err != nil {
-		// Post-commit: never fail the write. Startup rebuild fails hard on
-		// missing defs; a rare resolve error here skips timer update.
+		// Post-commit: never fail the write. Log and skip timer update.
+		e.logger.Printf("engine: post-commit ResolveSLA case=%s: %v", c.ID, err)
 		return
 	}
 	e.reconciler.ReconcileCommitted(c, spec)
@@ -343,25 +365,28 @@ func (e *Engine) ResolveSLA(c store.Case) (*SLASpec, error) {
 
 // ActiveWorkflowVersion returns the highest loaded version for name, used for new cases.
 func (e *Engine) ActiveWorkflowVersion(name string) (int, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return 0, fmt.Errorf("engine: workflow name: %w", ErrInvalid)
+	if err := validateWorkflowName(name); err != nil {
+		return 0, err
 	}
+	name = strings.TrimSpace(name)
 	v, ok := e.createActive[name]
 	if !ok {
-		return 0, fmt.Errorf("engine: workflow %q: %w", name, ErrNotFound)
+		return 0, fmt.Errorf("engine: workflow not found: %w", ErrNotFound)
 	}
 	return v, nil
 }
 
 func (e *Engine) lookup(name string, version int) (*workflow, error) {
+	if err := validateWorkflowName(name); err != nil {
+		return nil, err
+	}
 	name = strings.TrimSpace(name)
-	if name == "" || version < 1 {
+	if version < 1 {
 		return nil, fmt.Errorf("engine: workflow identity: %w", ErrInvalid)
 	}
 	wf, ok := e.defs[defKey(name, version)]
 	if !ok {
-		return nil, fmt.Errorf("engine: workflow %s: %w", defKey(name, version), ErrNotFound)
+		return nil, fmt.Errorf("engine: workflow not found: %w", ErrNotFound)
 	}
 	return wf, nil
 }
@@ -389,6 +414,28 @@ func validateActorReasonSizes(actor, reason string) error {
 	}
 	if len(reason) > maxReasonLen {
 		return fmt.Errorf("engine: reason exceeds %d bytes: %w", maxReasonLen, ErrInvalid)
+	}
+	return nil
+}
+
+func validateWorkflowName(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > maxWorkflowLen {
+		return fmt.Errorf("engine: workflow name: %w", ErrInvalid)
+	}
+	return nil
+}
+
+func validateCaseID(id string) error {
+	if id == "" || len(id) > maxCaseIDLen {
+		return fmt.Errorf("engine: case id: %w", ErrInvalid)
+	}
+	return nil
+}
+
+func validateStateName(name string) error {
+	if name == "" || len(name) > maxStateNameLen {
+		return fmt.Errorf("engine: state name: %w", ErrInvalid)
 	}
 	return nil
 }

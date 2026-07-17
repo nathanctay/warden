@@ -1,6 +1,7 @@
 package engine_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,7 +35,10 @@ states:
     terminal: true
 `)
 		_, err := engine.LoadFile(p)
-		if err == nil || !strings.Contains(err.Error(), "both be set") {
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !errors.Is(err, engine.ErrInvalid) {
 			t.Fatalf("err=%v", err)
 		}
 	})
@@ -82,6 +86,28 @@ states:
 		}
 	})
 
+	t.Run("sla_hours zero still present", func(t *testing.T) {
+		p := write("zero.yaml", `
+name: x
+version: 1
+initial: a
+states:
+  - id: a
+    sla_hours: 0
+    on_sla_breach:
+      to: b
+    transitions:
+      - to: b
+        requires_role: system
+  - id: b
+    terminal: true
+`)
+		_, err := engine.LoadFile(p)
+		if err == nil {
+			t.Fatal("expected error for sla_hours: 0")
+		}
+	})
+
 	t.Run("ok", func(t *testing.T) {
 		p := write("ok.yaml", `
 name: x
@@ -102,7 +128,7 @@ states:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if def.States[0].SLAHours != 2 || def.States[0].SLABreachTo != "b" {
+		if !def.States[0].HasSLA || def.States[0].SLAHours != 2 || def.States[0].SLABreachTo != "b" {
 			t.Fatalf("%+v", def.States[0])
 		}
 	})

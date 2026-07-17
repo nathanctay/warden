@@ -33,8 +33,9 @@ type Definition struct {
 type StateDef struct {
 	ID          string
 	Terminal    bool
-	SLAHours    int    // 0 = no SLA
-	SLABreachTo string // required when SLAHours > 0
+	HasSLA      bool // true when sla_hours / on_sla_breach were present in YAML
+	SLAHours    int
+	SLABreachTo string
 	Transitions []TransitionDef
 }
 
@@ -51,6 +52,12 @@ func validateDefinition(d *Definition) error {
 
 	if d.Name == "" {
 		return fmt.Errorf("engine: workflow name is required: %w", ErrInvalid)
+	}
+	if len(d.Name) > maxWorkflowLen {
+		return fmt.Errorf("engine: workflow name exceeds %d bytes: %w", maxWorkflowLen, ErrInvalid)
+	}
+	if err := validateOptionalRole(d.CreateRequiresRole); err != nil {
+		return fmt.Errorf("engine: workflow %q: create_requires_role: %w", d.Name, err)
 	}
 	if d.Version < 1 {
 		return fmt.Errorf("engine: workflow %q: version must be >= 1: %w", d.Name, ErrInvalid)
@@ -70,19 +77,23 @@ func validateDefinition(d *Definition) error {
 		if s.ID == "" {
 			return fmt.Errorf("engine: workflow %q: state[%d] id is required: %w", d.Name, i, ErrInvalid)
 		}
+		if len(s.ID) > maxStateNameLen {
+			return fmt.Errorf("engine: workflow %q: state %q id exceeds %d bytes: %w", d.Name, s.ID, maxStateNameLen, ErrInvalid)
+		}
 		if _, dup := stateIDs[s.ID]; dup {
 			return fmt.Errorf("engine: workflow %q: duplicate state %q: %w", d.Name, s.ID, ErrInvalid)
 		}
 		stateIDs[s.ID] = i
 
-		hasHours := s.SLAHours != 0
-		hasBreach := s.SLABreachTo != ""
-		if hasHours != hasBreach {
-			return fmt.Errorf("engine: workflow %q: state %q: sla_hours and on_sla_breach.to must both be set or both absent: %w", d.Name, s.ID, ErrInvalid)
-		}
-		if hasHours {
+		if s.HasSLA {
 			if s.Terminal {
 				return fmt.Errorf("engine: workflow %q: terminal state %q cannot have SLA: %w", d.Name, s.ID, ErrInvalid)
+			}
+			if s.SLABreachTo == "" {
+				return fmt.Errorf("engine: workflow %q: state %q: on_sla_breach.to is required when SLA is set: %w", d.Name, s.ID, ErrInvalid)
+			}
+			if len(s.SLABreachTo) > maxStateNameLen {
+				return fmt.Errorf("engine: workflow %q: state %q: on_sla_breach.to exceeds %d bytes: %w", d.Name, s.ID, maxStateNameLen, ErrInvalid)
 			}
 			if s.SLAHours < 1 {
 				return fmt.Errorf("engine: workflow %q: state %q: sla_hours must be >= 1: %w", d.Name, s.ID, ErrInvalid)
@@ -90,6 +101,8 @@ func validateDefinition(d *Definition) error {
 			if s.SLAHours > MaxSLAHours {
 				return fmt.Errorf("engine: workflow %q: state %q: sla_hours exceeds %d: %w", d.Name, s.ID, MaxSLAHours, ErrInvalid)
 			}
+		} else if s.SLAHours != 0 || s.SLABreachTo != "" {
+			return fmt.Errorf("engine: workflow %q: state %q: sla_hours and on_sla_breach.to must both be set or both absent: %w", d.Name, s.ID, ErrInvalid)
 		}
 
 		if s.Terminal && len(s.Transitions) > 0 {
@@ -108,6 +121,12 @@ func validateDefinition(d *Definition) error {
 			if t.To == "" {
 				return fmt.Errorf("engine: workflow %q: state %q: transition[%d] to is required: %w", d.Name, s.ID, j, ErrInvalid)
 			}
+			if len(t.To) > maxStateNameLen {
+				return fmt.Errorf("engine: workflow %q: state %q: transition to exceeds %d bytes: %w", d.Name, s.ID, maxStateNameLen, ErrInvalid)
+			}
+			if err := validateOptionalRole(t.RequiresRole); err != nil {
+				return fmt.Errorf("engine: workflow %q: state %q: transition to %q: %w", d.Name, s.ID, t.To, err)
+			}
 			if t.To == s.ID {
 				return fmt.Errorf("engine: workflow %q: state %q: self-transition forbidden: %w", d.Name, s.ID, ErrInvalid)
 			}
@@ -117,7 +136,7 @@ func validateDefinition(d *Definition) error {
 			seenTo[t.To] = struct{}{}
 		}
 
-		if hasBreach {
+		if s.HasSLA {
 			tr, ok := findTransition(s.Transitions, s.SLABreachTo)
 			if !ok {
 				return fmt.Errorf("engine: workflow %q: state %q: on_sla_breach.to %q is not a declared transition: %w", d.Name, s.ID, s.SLABreachTo, ErrInvalid)
@@ -194,4 +213,11 @@ func defKey(name string, version int) string {
 
 func slaDuration(hours int) time.Duration {
 	return time.Duration(hours) * time.Hour
+}
+
+func validateOptionalRole(role string) error {
+	if role == "" {
+		return nil
+	}
+	return validateRoleName(role)
 }

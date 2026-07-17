@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -21,7 +22,7 @@ func TestLoadFileValidation(t *testing.T) {
 		file    string
 		wantErr error
 	}{
-		{file: "bad_unknown_field.yaml", wantErr: nil}, // decode error, not ErrInvalid necessarily
+		{file: "bad_unknown_field.yaml", wantErr: ErrInvalid},
 		{file: "bad_unreachable.yaml", wantErr: ErrInvalid},
 		{file: "bad_no_initial.yaml", wantErr: ErrInvalid},
 		{file: "bad_duplicate_to.yaml", wantErr: ErrInvalid},
@@ -45,7 +46,108 @@ func TestLoadDirBuildingPermit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(defs) != 1 || defs[0].Name != "building_permit" || defs[0].Version != 1 {
-		t.Fatalf("got %+v", defs)
+	byVer := map[int]Definition{}
+	for _, d := range defs {
+		if d.Name != "building_permit" {
+			continue
+		}
+		if _, exists := byVer[d.Version]; exists {
+			t.Fatalf("duplicate building_permit version %d", d.Version)
+		}
+		byVer[d.Version] = d
+	}
+	if len(byVer) != 2 {
+		t.Fatalf("building_permit versions = %+v, want exactly 1 and 2", byVer)
+	}
+	v1, ok := byVer[1]
+	if !ok {
+		t.Fatal("missing v1")
+	}
+	v2, ok := byVer[2]
+	if !ok {
+		t.Fatal("missing v2")
+	}
+	v2UnderReviewFound := false
+	for _, s := range v2.States {
+		if s.ID != "under_review" {
+			continue
+		}
+		v2UnderReviewFound = true
+		if !s.HasSLA {
+			t.Fatalf("v2 under_review state has no SLA: %+v", s)
+		}
+	}
+	if !v2UnderReviewFound {
+		t.Fatalf("v2 missing under_review state: %+v", v2.States)
+	}
+	v1UnderReviewFound := false
+	for _, s := range v1.States {
+		if s.ID == "under_review" && s.HasSLA {
+			t.Fatalf("v1 under_review state must not have SLA: %+v", s)
+		}
+		if s.ID == "under_review" {
+			v1UnderReviewFound = true
+		}
+	}
+	if !v1UnderReviewFound {
+		t.Fatalf("v1 missing under_review state: %+v", v1.States)
+	}
+}
+
+func TestDefinitionRejectsOversizedIdentifiers(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Definition)
+	}{
+		{
+			name: "workflow name",
+			mutate: func(def *Definition) {
+				def.Name = strings.Repeat("w", maxWorkflowLen+1)
+			},
+		},
+		{
+			name: "state id",
+			mutate: func(def *Definition) {
+				def.States[0].ID = strings.Repeat("s", maxStateNameLen+1)
+			},
+		},
+		{
+			name: "transition target",
+			mutate: func(def *Definition) {
+				def.States[0].Transitions[0].To = strings.Repeat("t", maxStateNameLen+1)
+			},
+		},
+		{
+			name: "create role",
+			mutate: func(def *Definition) {
+				def.CreateRequiresRole = strings.Repeat("r", maxRoleLen+1)
+			},
+		},
+		{
+			name: "transition role",
+			mutate: func(def *Definition) {
+				def.States[0].Transitions[0].RequiresRole = strings.Repeat("r", maxRoleLen+1)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			def := Definition{
+				Name:    "bounded",
+				Version: 1,
+				Initial: "start",
+				States: []StateDef{
+					{ID: "start", Transitions: []TransitionDef{{To: "done"}}},
+					{ID: "done", Terminal: true},
+				},
+			}
+			tt.mutate(&def)
+
+			err := validateDefinition(&def)
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("validateDefinition() error = %v, want ErrInvalid", err)
+			}
+		})
 	}
 }
