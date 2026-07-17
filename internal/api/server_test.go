@@ -146,7 +146,7 @@ func newTestHandler(t *testing.T) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng, err := engine.New(st, defs, engine.DemoGuards(), nil)
+	eng, err := engine.New(st, defs, engine.DemoGuards(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
