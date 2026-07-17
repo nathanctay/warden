@@ -1,0 +1,23 @@
+name: building_permit
+version: 1
+initial: submitted
+
+states:
+  - id: submitted
+    transitions:
+      - to: under_review
+        requires_role: staff
+
+  - id: under_review
+    transitions:
+      - to: needs_correction
+        requires_role: staff
+      - to: approved
+        requires_role: staff
+
+  - id: needs_correction
+    transitions:
+      - to: under_review
+
+  - id: approved
+    terminal: true

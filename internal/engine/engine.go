@@ -1,0 +1,356 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/nathanctay/warden/internal/store"
+)
+
+type caseStore interface {
+	CreateCase(ctx context.Context, c store.Case, e store.Event) (store.Case, error)
+	AppendTransition(ctx context.Context, caseID string, expectedVersion int, e store.Event) (store.Case, error)
+	GetCase(ctx context.Context, id string) (store.Case, error)
+}
+
+type IDGenerator func() string
+
+func UUIDGenerator() string {
+	return uuid.NewString()
+}
+
+type Engine struct {
+	store        caseStore
+	ids          IDGenerator
+	defs         map[string]*workflow
+	createActive map[string]int // workflow name → highest loaded version (only version allowed for CreateCase)
+}
+
+type workflow struct {
+	name               string
+	version            int
+	initial            string
+	createRequiresRole string
+	states             map[string]*state
+}
+
+type state struct {
+	id          string
+	terminal    bool
+	transitions map[string]*transition
+}
+
+type transition struct {
+	to           string
+	requiresRole string
+	guard        GuardFunc
+}
+
+type CreateCaseInput struct {
+	Workflow        string
+	WorkflowVersion int
+	Actor           string
+	Data            json.RawMessage
+}
+
+// TransitionInput.Data is a full replacement of case JSON when non-empty.
+// It is only allowed on transitions that have no guard (unguarded updates /
+// resubmits). Guards always evaluate persisted Current data, never ProposedData.
+// ExpectedVersion is required and must match the case's current version.
+type TransitionInput struct {
+	CaseID          string
+	To              string
+	Actor           string
+	Reason          string
+	Data            json.RawMessage
+	ExpectedVersion int
+}
+
+func New(s caseStore, defs []Definition, guards *GuardRegistry, ids IDGenerator) (*Engine, error) {
+	if s == nil {
+		return nil, fmt.Errorf("engine: store is required: %w", ErrInvalid)
+	}
+	if guards == nil {
+		return nil, fmt.Errorf("engine: guard registry is required: %w", ErrInvalid)
+	}
+	if ids == nil {
+		ids = UUIDGenerator
+	}
+	if len(defs) == 0 {
+		return nil, fmt.Errorf("engine: at least one workflow definition is required: %w", ErrInvalid)
+	}
+
+	guardFns := guards.clone()
+	compiled := make(map[string]*workflow, len(defs))
+	createActive := make(map[string]int)
+	for i := range defs {
+		def := defs[i]
+		if err := validateDefinition(&def); err != nil {
+			return nil, err
+		}
+		key := defKey(def.Name, def.Version)
+		if _, dup := compiled[key]; dup {
+			return nil, fmt.Errorf("engine: duplicate workflow %s: %w", key, ErrInvalid)
+		}
+		wf, err := compileWorkflow(def, guardFns)
+		if err != nil {
+			return nil, err
+		}
+		compiled[key] = wf
+		if def.Version > createActive[def.Name] {
+			createActive[def.Name] = def.Version
+		}
+	}
+
+	return &Engine{store: s, ids: ids, defs: compiled, createActive: createActive}, nil
+}
+
+func compileWorkflow(def Definition, guards map[string]GuardFunc) (*workflow, error) {
+	wf := &workflow{
+		name:               def.Name,
+		version:            def.Version,
+		initial:            def.Initial,
+		createRequiresRole: def.CreateRequiresRole,
+		states:             make(map[string]*state, len(def.States)),
+	}
+	for _, sdef := range def.States {
+		st := &state{
+			id:          sdef.ID,
+			terminal:    sdef.Terminal,
+			transitions: make(map[string]*transition, len(sdef.Transitions)),
+		}
+		for _, tdef := range sdef.Transitions {
+			tr := &transition{
+				to:           tdef.To,
+				requiresRole: tdef.RequiresRole,
+			}
+			if tdef.Guard != "" {
+				fn, ok := guards[tdef.Guard]
+				if !ok {
+					return nil, fmt.Errorf("engine: workflow %s: unknown guard %q: %w", defKey(def.Name, def.Version), tdef.Guard, ErrInvalid)
+				}
+				tr.guard = fn
+			}
+			st.transitions[tdef.To] = tr
+		}
+		wf.states[sdef.ID] = st
+	}
+	return wf, nil
+}
+
+const (
+	maxActorLen  = 128
+	maxReasonLen = 1024
+	maxDataBytes = 64 << 10 // 64 KiB
+)
+
+func (e *Engine) CreateCase(ctx context.Context, in CreateCaseInput) (store.Case, error) {
+	actor, err := ParseActor(in.Actor)
+	if err != nil {
+		return store.Case{}, err
+	}
+	if err := validateOptionalJSON(in.Data); err != nil {
+		return store.Case{}, err
+	}
+	if err := validateActorReasonSizes(actor.Raw, ""); err != nil {
+		return store.Case{}, err
+	}
+	if err := validateDataSize(in.Data); err != nil {
+		return store.Case{}, err
+	}
+
+	wf, err := e.lookup(in.Workflow, in.WorkflowVersion)
+	if err != nil {
+		return store.Case{}, err
+	}
+	if active := e.createActive[wf.name]; in.WorkflowVersion != active {
+		return store.Case{}, fmt.Errorf("engine: create %s: only active version %d may be used for new cases: %w", defKey(wf.name, wf.version), active, ErrInvalid)
+	}
+	if wf.createRequiresRole != "" && actor.Role != wf.createRequiresRole {
+		return store.Case{}, fmt.Errorf("engine: create %s: role %q: %w", defKey(wf.name, wf.version), actor.Role, ErrForbidden)
+	}
+
+	id := e.ids()
+	if id == "" {
+		return store.Case{}, fmt.Errorf("engine: id generator returned empty id: %w", ErrInvalid)
+	}
+
+	c := store.Case{
+		ID:              id,
+		Workflow:        wf.name,
+		WorkflowVersion: wf.version,
+		State:           wf.initial,
+		Data:            in.Data,
+	}
+	ev := store.Event{
+		ToState: wf.initial,
+		Actor:   actor.Raw,
+	}
+
+	created, err := e.store.CreateCase(ctx, c, ev)
+	if err != nil {
+		return store.Case{}, mapStoreErr(err, "create case")
+	}
+	return created, nil
+}
+
+func (e *Engine) Transition(ctx context.Context, in TransitionInput) (store.Case, error) {
+	if in.CaseID == "" || in.To == "" || in.ExpectedVersion < 1 {
+		return store.Case{}, fmt.Errorf("engine: transition: %w", ErrInvalid)
+	}
+	actor, err := ParseActor(in.Actor)
+	if err != nil {
+		return store.Case{}, err
+	}
+	if err := validateOptionalJSON(in.Data); err != nil {
+		return store.Case{}, err
+	}
+	if err := validateActorReasonSizes(actor.Raw, in.Reason); err != nil {
+		return store.Case{}, err
+	}
+	if err := validateDataSize(in.Data); err != nil {
+		return store.Case{}, err
+	}
+
+	current, err := e.store.GetCase(ctx, in.CaseID)
+	if err != nil {
+		return store.Case{}, mapStoreErr(err, "get case")
+	}
+	if current.Version != in.ExpectedVersion {
+		return store.Case{}, fmt.Errorf("engine: case %q: expected version %d, have %d: %w", in.CaseID, in.ExpectedVersion, current.Version, ErrConflict)
+	}
+
+	wf, err := e.lookup(current.Workflow, current.WorkflowVersion)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return store.Case{}, fmt.Errorf("engine: case %q references %s: %w", in.CaseID, defKey(current.Workflow, current.WorkflowVersion), ErrUnavailableDefinition)
+		}
+		return store.Case{}, err
+	}
+
+	st, ok := wf.states[current.State]
+	if !ok {
+		return store.Case{}, fmt.Errorf("engine: case %q in unknown state %q: %w", in.CaseID, current.State, ErrUnavailableDefinition)
+	}
+	if st.terminal {
+		return store.Case{}, fmt.Errorf("engine: case %q state %q is terminal: %w", in.CaseID, current.State, ErrIllegalTransition)
+	}
+
+	tr, ok := st.transitions[in.To]
+	if !ok {
+		return store.Case{}, fmt.Errorf("engine: case %q: no transition %q → %q: %w", in.CaseID, current.State, in.To, ErrIllegalTransition)
+	}
+	if tr.requiresRole != "" && actor.Role != tr.requiresRole {
+		return store.Case{}, fmt.Errorf("engine: case %q: role %q: %w", in.CaseID, actor.Role, ErrForbidden)
+	}
+
+	// Data is a full replace. Guarded transitions may not carry data — guards
+	// must decide from persisted facts only.
+	if len(in.Data) > 0 && tr.guard != nil {
+		return store.Case{}, fmt.Errorf("engine: case %q: data updates are not allowed on guarded transitions: %w", in.CaseID, ErrInvalid)
+	}
+
+	if tr.guard != nil {
+		currentForGuard := current
+		currentForGuard.Data = cloneJSON(current.Data)
+		ok, gerr := tr.guard(ctx, GuardContext{
+			Current:      currentForGuard,
+			ProposedData: cloneJSON(in.Data),
+			Actor:        actor,
+			To:           in.To,
+			Reason:       in.Reason,
+		})
+		if gerr != nil {
+			return store.Case{}, newOperationalError(
+				fmt.Sprintf("engine: case %q: guard failed", in.CaseID),
+				gerr,
+			)
+		}
+		if !ok {
+			return store.Case{}, fmt.Errorf("engine: case %q: guard denied %q → %q: %w", in.CaseID, current.State, in.To, ErrDenied)
+		}
+	}
+
+	updated, err := e.store.AppendTransition(ctx, in.CaseID, current.Version, store.Event{
+		FromState: current.State,
+		ToState:   in.To,
+		Actor:     actor.Raw,
+		Reason:    in.Reason,
+		Data:      in.Data,
+	})
+	if err != nil {
+		return store.Case{}, mapStoreErr(err, "append transition")
+	}
+	return updated, nil
+}
+
+// ActiveWorkflowVersion returns the highest loaded version for name, used for new cases.
+func (e *Engine) ActiveWorkflowVersion(name string) (int, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return 0, fmt.Errorf("engine: workflow name: %w", ErrInvalid)
+	}
+	v, ok := e.createActive[name]
+	if !ok {
+		return 0, fmt.Errorf("engine: workflow %q: %w", name, ErrNotFound)
+	}
+	return v, nil
+}
+
+func (e *Engine) lookup(name string, version int) (*workflow, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || version < 1 {
+		return nil, fmt.Errorf("engine: workflow identity: %w", ErrInvalid)
+	}
+	wf, ok := e.defs[defKey(name, version)]
+	if !ok {
+		return nil, fmt.Errorf("engine: workflow %s: %w", defKey(name, version), ErrNotFound)
+	}
+	return wf, nil
+}
+
+func validateOptionalJSON(data json.RawMessage) error {
+	if len(data) == 0 {
+		return nil
+	}
+	if !json.Valid(data) {
+		return fmt.Errorf("engine: data: %w", ErrInvalid)
+	}
+	return nil
+}
+
+func validateDataSize(data json.RawMessage) error {
+	if len(data) > maxDataBytes {
+		return fmt.Errorf("engine: data exceeds %d bytes: %w", maxDataBytes, ErrInvalid)
+	}
+	return nil
+}
+
+func validateActorReasonSizes(actor, reason string) error {
+	if len(actor) > maxActorLen {
+		return fmt.Errorf("engine: actor exceeds %d bytes: %w", maxActorLen, ErrInvalid)
+	}
+	if len(reason) > maxReasonLen {
+		return fmt.Errorf("engine: reason exceeds %d bytes: %w", maxReasonLen, ErrInvalid)
+	}
+	return nil
+}
+
+func mapStoreErr(err error, op string) error {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return fmt.Errorf("engine: %s: %w", op, ErrNotFound)
+	case errors.Is(err, store.ErrAlreadyExists):
+		return fmt.Errorf("engine: %s: %w", op, ErrAlreadyExists)
+	case errors.Is(err, store.ErrConflict):
+		return fmt.Errorf("engine: %s: %w", op, ErrConflict)
+	case errors.Is(err, store.ErrInvalid):
+		return fmt.Errorf("engine: %s: %w", op, ErrInvalid)
+	default:
+		return fmt.Errorf("engine: %s: %w", op, err)
+	}
+}

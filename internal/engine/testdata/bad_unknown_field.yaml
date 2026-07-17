@@ -1,0 +1,10 @@
+name: bad
+version: 1
+initial: a
+states:
+  - id: a
+    sla_hours: 72
+    transitions:
+      - to: b
+  - id: b
+    terminal: true

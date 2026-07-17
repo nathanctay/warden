@@ -1,0 +1,12 @@
+name: bad
+version: 1
+initial: a
+states:
+  - id: a
+    transitions:
+      - to: b
+        requires_role: staff
+      - to: b
+        guard: something
+  - id: b
+    terminal: true

@@ -1,0 +1,13 @@
+name: first
+version: 1
+initial: a
+states:
+  - id: a
+    terminal: true
+---
+name: second
+version: 1
+initial: a
+states:
+  - id: a
+    terminal: true

@@ -1,0 +1,10 @@
+name: guarded
+version: 1
+initial: a
+states:
+  - id: a
+    transitions:
+      - to: b
+        guard: needs_flag
+  - id: b
+    terminal: true

@@ -1,0 +1,11 @@
+name: bad
+version: 1
+initial: a
+states:
+  - id: a
+    transitions:
+      - to: b
+  - id: b
+    terminal: true
+  - id: orphan
+    terminal: true
