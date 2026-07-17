@@ -3,7 +3,7 @@ version: 1
 initial: a
 states:
   - id: a
-    sla_hours: 72
+    fancy_feature: true
     transitions:
       - to: b
   - id: b

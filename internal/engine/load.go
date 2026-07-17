@@ -22,7 +22,13 @@ type workflowDTO struct {
 type stateDTO struct {
 	ID          string          `yaml:"id"`
 	Terminal    bool            `yaml:"terminal"`
+	SLAHours    int             `yaml:"sla_hours"`
+	OnSLABreach *slaBreachDTO   `yaml:"on_sla_breach"`
 	Transitions []transitionDTO `yaml:"transitions"`
+}
+
+type slaBreachDTO struct {
+	To string `yaml:"to"`
 }
 
 type transitionDTO struct {
@@ -94,7 +100,11 @@ func LoadFile(path string) (Definition, error) {
 		st := StateDef{
 			ID:          s.ID,
 			Terminal:    s.Terminal,
+			SLAHours:    s.SLAHours,
 			Transitions: make([]TransitionDef, len(s.Transitions)),
+		}
+		if s.OnSLABreach != nil {
+			st.SLABreachTo = s.OnSLABreach.To
 		}
 		for j, t := range s.Transitions {
 			st.Transitions[j] = TransitionDef{

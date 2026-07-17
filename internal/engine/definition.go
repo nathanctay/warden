@@ -3,7 +3,22 @@ package engine
 import (
 	"fmt"
 	"strings"
+	"time"
 )
+
+// MaxSLAHours caps sla_hours before converting to time.Duration.
+const MaxSLAHours = 8760 // 1 year
+
+// SystemSchedulerActor is the actor used for declarative SLA breach transitions.
+// ParseActor yields role "system".
+const SystemSchedulerActor = "system:scheduler"
+
+// SLASpec is the compiled SLA for a state.
+type SLASpec struct {
+	Hours    int
+	Target   string
+	Duration time.Duration
+}
 
 // Definition is a structurally validated workflow loaded from YAML.
 // It is not yet bound to guard implementations.
@@ -18,6 +33,8 @@ type Definition struct {
 type StateDef struct {
 	ID          string
 	Terminal    bool
+	SLAHours    int    // 0 = no SLA
+	SLABreachTo string // required when SLAHours > 0
 	Transitions []TransitionDef
 }
 
@@ -49,6 +66,7 @@ func validateDefinition(d *Definition) error {
 	for i := range d.States {
 		s := &d.States[i]
 		s.ID = strings.TrimSpace(s.ID)
+		s.SLABreachTo = strings.TrimSpace(s.SLABreachTo)
 		if s.ID == "" {
 			return fmt.Errorf("engine: workflow %q: state[%d] id is required: %w", d.Name, i, ErrInvalid)
 		}
@@ -56,6 +74,23 @@ func validateDefinition(d *Definition) error {
 			return fmt.Errorf("engine: workflow %q: duplicate state %q: %w", d.Name, s.ID, ErrInvalid)
 		}
 		stateIDs[s.ID] = i
+
+		hasHours := s.SLAHours != 0
+		hasBreach := s.SLABreachTo != ""
+		if hasHours != hasBreach {
+			return fmt.Errorf("engine: workflow %q: state %q: sla_hours and on_sla_breach.to must both be set or both absent: %w", d.Name, s.ID, ErrInvalid)
+		}
+		if hasHours {
+			if s.Terminal {
+				return fmt.Errorf("engine: workflow %q: terminal state %q cannot have SLA: %w", d.Name, s.ID, ErrInvalid)
+			}
+			if s.SLAHours < 1 {
+				return fmt.Errorf("engine: workflow %q: state %q: sla_hours must be >= 1: %w", d.Name, s.ID, ErrInvalid)
+			}
+			if s.SLAHours > MaxSLAHours {
+				return fmt.Errorf("engine: workflow %q: state %q: sla_hours exceeds %d: %w", d.Name, s.ID, MaxSLAHours, ErrInvalid)
+			}
+		}
 
 		if s.Terminal && len(s.Transitions) > 0 {
 			return fmt.Errorf("engine: workflow %q: terminal state %q has transitions: %w", d.Name, s.ID, ErrInvalid)
@@ -81,6 +116,19 @@ func validateDefinition(d *Definition) error {
 			}
 			seenTo[t.To] = struct{}{}
 		}
+
+		if hasBreach {
+			tr, ok := findTransition(s.Transitions, s.SLABreachTo)
+			if !ok {
+				return fmt.Errorf("engine: workflow %q: state %q: on_sla_breach.to %q is not a declared transition: %w", d.Name, s.ID, s.SLABreachTo, ErrInvalid)
+			}
+			if tr.Guard != "" {
+				return fmt.Errorf("engine: workflow %q: state %q: SLA breach transition %q must not have a guard: %w", d.Name, s.ID, s.SLABreachTo, ErrInvalid)
+			}
+			if tr.RequiresRole != "" && tr.RequiresRole != "system" {
+				return fmt.Errorf("engine: workflow %q: state %q: SLA breach transition %q requires_role must be empty or %q: %w", d.Name, s.ID, s.SLABreachTo, "system", ErrInvalid)
+			}
+		}
 	}
 
 	if _, ok := stateIDs[d.Initial]; !ok {
@@ -99,6 +147,15 @@ func validateDefinition(d *Definition) error {
 		return err
 	}
 	return nil
+}
+
+func findTransition(trs []TransitionDef, to string) (TransitionDef, bool) {
+	for _, t := range trs {
+		if t.To == to {
+			return t, true
+		}
+	}
+	return TransitionDef{}, false
 }
 
 func checkReachable(d *Definition) error {
@@ -133,4 +190,8 @@ func checkReachable(d *Definition) error {
 
 func defKey(name string, version int) string {
 	return fmt.Sprintf("%s@%d", name, version)
+}
+
+func slaDuration(hours int) time.Duration {
+	return time.Duration(hours) * time.Hour
 }

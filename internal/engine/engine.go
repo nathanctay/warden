@@ -17,6 +17,13 @@ type caseStore interface {
 	GetCase(ctx context.Context, id string) (store.Case, error)
 }
 
+// CommitReconciler is notified after a successful create/transition commit.
+// spec is nil when the case has no SLA in its current state (cancel timer).
+// Implementations must not fail the engine call; adapters own logging.
+type CommitReconciler interface {
+	ReconcileCommitted(c store.Case, spec *SLASpec)
+}
+
 type IDGenerator func() string
 
 func UUIDGenerator() string {
@@ -28,6 +35,7 @@ type Engine struct {
 	ids          IDGenerator
 	defs         map[string]*workflow
 	createActive map[string]int // workflow name → highest loaded version (only version allowed for CreateCase)
+	reconciler   CommitReconciler
 }
 
 type workflow struct {
@@ -41,6 +49,7 @@ type workflow struct {
 type state struct {
 	id          string
 	terminal    bool
+	sla         *SLASpec
 	transitions map[string]*transition
 }
 
@@ -70,7 +79,7 @@ type TransitionInput struct {
 	ExpectedVersion int
 }
 
-func New(s caseStore, defs []Definition, guards *GuardRegistry, ids IDGenerator) (*Engine, error) {
+func New(s caseStore, defs []Definition, guards *GuardRegistry, ids IDGenerator, rec CommitReconciler) (*Engine, error) {
 	if s == nil {
 		return nil, fmt.Errorf("engine: store is required: %w", ErrInvalid)
 	}
@@ -106,7 +115,7 @@ func New(s caseStore, defs []Definition, guards *GuardRegistry, ids IDGenerator)
 		}
 	}
 
-	return &Engine{store: s, ids: ids, defs: compiled, createActive: createActive}, nil
+	return &Engine{store: s, ids: ids, defs: compiled, createActive: createActive, reconciler: rec}, nil
 }
 
 func compileWorkflow(def Definition, guards map[string]GuardFunc) (*workflow, error) {
@@ -122,6 +131,13 @@ func compileWorkflow(def Definition, guards map[string]GuardFunc) (*workflow, er
 			id:          sdef.ID,
 			terminal:    sdef.Terminal,
 			transitions: make(map[string]*transition, len(sdef.Transitions)),
+		}
+		if sdef.SLAHours > 0 {
+			st.sla = &SLASpec{
+				Hours:    sdef.SLAHours,
+				Target:   sdef.SLABreachTo,
+				Duration: slaDuration(sdef.SLAHours),
+			}
 		}
 		for _, tdef := range sdef.Transitions {
 			tr := &transition{
@@ -195,6 +211,7 @@ func (e *Engine) CreateCase(ctx context.Context, in CreateCaseInput) (store.Case
 	if err != nil {
 		return store.Case{}, mapStoreErr(err, "create case")
 	}
+	e.reconcile(created)
 	return created, nil
 }
 
@@ -285,7 +302,43 @@ func (e *Engine) Transition(ctx context.Context, in TransitionInput) (store.Case
 	if err != nil {
 		return store.Case{}, mapStoreErr(err, "append transition")
 	}
+	e.reconcile(updated)
 	return updated, nil
+}
+
+func (e *Engine) reconcile(c store.Case) {
+	if e.reconciler == nil {
+		return
+	}
+	spec, err := e.ResolveSLA(c)
+	if err != nil {
+		// Post-commit: never fail the write. Startup rebuild fails hard on
+		// missing defs; a rare resolve error here skips timer update.
+		return
+	}
+	e.reconciler.ReconcileCommitted(c, spec)
+}
+
+// ResolveSLA returns the SLA for the case's pinned workflow version and state.
+// ok is represented by a non-nil *SLASpec. Missing pinned definition is an error
+// (startup rebuild must fail; post-commit reconcile skips on error).
+func (e *Engine) ResolveSLA(c store.Case) (*SLASpec, error) {
+	wf, err := e.lookup(c.Workflow, c.WorkflowVersion)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("engine: case %q references %s: %w", c.ID, defKey(c.Workflow, c.WorkflowVersion), ErrUnavailableDefinition)
+		}
+		return nil, err
+	}
+	st, ok := wf.states[c.State]
+	if !ok {
+		return nil, fmt.Errorf("engine: case %q in unknown state %q: %w", c.ID, c.State, ErrUnavailableDefinition)
+	}
+	if st.sla == nil {
+		return nil, nil
+	}
+	cp := *st.sla
+	return &cp, nil
 }
 
 // ActiveWorkflowVersion returns the highest loaded version for name, used for new cases.

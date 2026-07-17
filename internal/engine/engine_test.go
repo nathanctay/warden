@@ -85,7 +85,7 @@ func TestGuardExecutionError(t *testing.T) {
 		return false, fmt.Errorf("lookup: %w", store.ErrNotFound)
 	})
 	s := openStore(t)
-	eng, err := engine.New(s, []engine.Definition{def}, reg, fixedIDs("g1"))
+	eng, err := engine.New(s, []engine.Definition{def}, reg, fixedIDs("g1"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestMissingGuardAtNew(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = engine.New(openStore(t), []engine.Definition{def}, engine.NewGuardRegistry(), nil)
+	_, err = engine.New(openStore(t), []engine.Definition{def}, engine.NewGuardRegistry(), nil, nil)
 	if !errors.Is(err, engine.ErrInvalid) {
 		t.Fatalf("got %v, want ErrInvalid", err)
 	}
@@ -254,7 +254,7 @@ func newTestEngineWithStore(t *testing.T, s store.EventStore, ids engine.IDGener
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng, err := engine.New(s, defs, engine.DemoGuards(), ids)
+	eng, err := engine.New(s, defs, engine.DemoGuards(), ids, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
