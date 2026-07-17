@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Warden — Case Viewer</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <a class="skip-link" href="#main" id="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="brand">
+      <p class="brand-mark">Warden</p>
+      <p class="brand-sub">Case viewer</p>
+    </div>
+    <p class="trust-note">Read-only view. API mutations remain trust-the-caller.</p>
+  </header>
+
+  <div id="announce" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <main id="main" class="shell" tabindex="-1">
+    <section id="view-list" class="view" hidden>
+      <header class="view-header">
+        <h1 id="list-title" tabindex="-1">Cases</h1>
+        <p class="lede">Newest updates first. Load more appends older cases.</p>
+      </header>
+      <div id="list-status" class="status-line" role="status"></div>
+      <div class="table-wrap">
+        <table class="case-table" aria-label="Cases">
+          <thead>
+            <tr>
+              <th scope="col">ID</th>
+              <th scope="col">Workflow</th>
+              <th scope="col">State</th>
+              <th scope="col">Version</th>
+              <th scope="col">Updated</th>
+            </tr>
+          </thead>
+          <tbody id="case-rows"></tbody>
+        </table>
+      </div>
+      <div class="pager">
+        <button type="button" id="list-more" class="btn" hidden>Load more</button>
+      </div>
+    </section>
+
+    <section id="view-detail" class="view" hidden>
+      <header class="view-header detail-header">
+        <p class="crumb"><a href="#/" id="back-link">← Cases</a></p>
+        <h1 id="detail-title" tabindex="-1">Case</h1>
+        <dl id="detail-meta" class="meta-grid"></dl>
+      </header>
+
+      <div id="detail-status" class="status-line" role="status"></div>
+
+      <section class="panel" aria-labelledby="data-heading">
+        <h2 id="data-heading">Case data</h2>
+        <pre id="case-data" class="json-block"></pre>
+      </section>
+
+      <section class="panel" aria-labelledby="history-heading">
+        <h2 id="history-heading">Transition history</h2>
+        <p class="lede">Chronological. Load more appends later events.</p>
+        <ol id="timeline" class="timeline"></ol>
+        <div class="pager">
+          <button type="button" id="history-more" class="btn" hidden>Load more</button>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

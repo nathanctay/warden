@@ -19,6 +19,7 @@ import (
 	"github.com/nathanctay/warden/internal/engine"
 	"github.com/nathanctay/warden/internal/scheduler"
 	"github.com/nathanctay/warden/internal/store"
+	"github.com/nathanctay/warden/internal/ui"
 )
 
 func main() {
@@ -95,7 +96,7 @@ func run(ctx context.Context, args []string, logger *log.Logger) error {
 	}()
 
 	httpSrv := &http.Server{
-		Handler:           api.NewServer(eng, st, logger).Handler(),
+		Handler:           ui.Mount(api.NewServer(eng, st, logger).Handler()),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -109,7 +110,7 @@ func run(ctx context.Context, args []string, logger *log.Logger) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Printf("warden listening on %s (workflows=%s db=%s)", ln.Addr(), *workflows, *dbPath)
+		logger.Printf("warden listening on %s (workflows=%s db=%s); case viewer at http://%s/", ln.Addr(), *workflows, *dbPath, ln.Addr())
 		err := httpSrv.Serve(ln)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err

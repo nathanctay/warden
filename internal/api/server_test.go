@@ -20,6 +20,7 @@ import (
 	"github.com/nathanctay/warden/internal/api"
 	"github.com/nathanctay/warden/internal/engine"
 	"github.com/nathanctay/warden/internal/store"
+	"github.com/nathanctay/warden/internal/ui"
 )
 
 func TestCreateTransitionHistory(t *testing.T) {
@@ -394,6 +395,35 @@ func getHistoryPage(t *testing.T, h http.Handler, path string) testHistoryPage {
 		t.Fatal(err)
 	}
 	return page
+}
+
+func TestMountedUILeavesCasesAsJSON(t *testing.T) {
+	h := ui.Mount(newTestHandler(t))
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cases", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/cases status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("/cases Content-Type=%q", ct)
+	}
+	if strings.Contains(rec.Body.String(), "<html") {
+		t.Fatal("/cases returned HTML")
+	}
+
+	// Trailing slash must still hit the API mux (not the HTML viewer).
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cases/", nil))
+	if strings.Contains(rec.Body.String(), "Case viewer") || strings.Contains(strings.ToLower(rec.Body.String()), "<!doctype html") {
+		t.Fatalf("/cases/ returned HTML viewer: %s", rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Case viewer") {
+		t.Fatalf("viewer / status=%d", rec.Code)
+	}
 }
 
 func newTestHandler(t *testing.T) http.Handler {

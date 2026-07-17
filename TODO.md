@@ -9,7 +9,8 @@ Deferred work — not blocking the completed MVP / SLA slice.
   - [ ] `postgres.go` implementing `EventStore`
   - [ ] Dialect-specific migrations or a migrator that supports both drivers
 - [ ] Role/permission model beyond a single `requires_role` string
-- [ ] Minimal admin UI for visualizing a case's transition history
+- [x] Case viewer UI (read-only v1): list, detail, history timeline — see AGENTCONTEXT
+  - [ ] Later: demo create/transition behind `--enable-demo-actions` (UI-only; not API security)
 - [ ] Tamper-evident event log (hash-chained events)
 - [ ] General `on_enter` actions / durable outbox
 - [ ] Real authentication (replace trust-the-caller `actor`)

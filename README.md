@@ -152,11 +152,12 @@ cd warden
 go run ./cmd/warden --workflows workflows --db warden.db
 ```
 
-Defaults to `127.0.0.1:8080` (loopback only). Actor identity is a
-trust-the-caller string for now (e.g. `staff:tom`). Omit
+Defaults to `127.0.0.1:8080` (loopback only). Open `http://127.0.0.1:8080/`
+for the read-only case viewer (list, detail, transition history). Actor
+identity is a trust-the-caller string for now (e.g. `staff:tom`). Omit
 `workflow_version` to use the highest loaded version for that name. Role
 checks enforce workflow rules, but asserted roles are not an authentication
-or security boundary.
+or security boundary. The viewer does not add API security.
 
 ```bash
 # create a case
@@ -201,7 +202,7 @@ system where "the audit log is wrong" is not an acceptable failure mode.
 - [ ] Second example workflow (business license) to prove genericity
 - [ ] PostgreSQL store driver (same `EventStore` interface as SQLite)
 - [ ] Role/permission model beyond a single `requires_role` string
-- [ ] Minimal admin UI for visualizing a case's transition history
+- [x] Case viewer UI (read-only list, detail, transition history)
 - [ ] Tamper-evident event log (hash-chained events)
 - [ ] General `on_enter` actions / durable outbox
 - [ ] Field-level / role-gated object patching in a new workflow version
