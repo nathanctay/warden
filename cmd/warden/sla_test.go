@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,16 +20,14 @@ import (
 
 func TestRebuildMultiPageOverdueAndUntimed(t *testing.T) {
 	ctx := context.Background()
-	st := openCmdStore(t)
+	clock := time.Now().Add(-2 * time.Hour)
+	st := openCmdStoreWithOptions(t, store.StoreOptions{Now: func() time.Time { return clock }})
 
 	wfPath := writeShortSLAWorkflow(t)
 	defs, err := engine.LoadFile(wfPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	past := time.Now().Add(-2 * time.Hour)
-	st.Now = func() time.Time { return past }
 
 	var eng *engine.Engine
 	sched, err := scheduler.New(scheduler.Options{
@@ -37,7 +38,7 @@ func TestRebuildMultiPageOverdueAndUntimed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng, err = engine.New(st, []engine.Definition{defs}, engine.NewGuardRegistry(), seqIDs(), &slaReconciler{sched: sched})
+	eng, err = engine.New(st, []engine.Definition{defs}, engine.NewGuardRegistry(), seqIDs(), &slaReconciler{sched: sched}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,12 +86,13 @@ func TestRebuildMultiPageOverdueAndUntimed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng2, err = engine.New(st, []engine.Definition{defs}, engine.NewGuardRegistry(), nil, &slaReconciler{sched: sched2})
+	eng2, err = engine.New(st, []engine.Definition{defs}, engine.NewGuardRegistry(), nil, &slaReconciler{sched: sched2}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	st.Now = time.Now
+	transitionTime := time.Now()
+	clock = transitionTime
 	if err := rebuildSLATimersPaged(ctx, st, eng2, sched2, 2); err != nil {
 		t.Fatal(err)
 	}
@@ -115,6 +117,19 @@ func TestRebuildMultiPageOverdueAndUntimed(t *testing.T) {
 	if len(page.Cases) != 1 {
 		t.Fatalf("untimed submitted cases=%d", len(page.Cases))
 	}
+
+	escalated, err := st.ListCases(ctx, store.ListFilter{State: "escalated", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(escalated.Cases) != 3 {
+		t.Fatalf("escalated cases=%d, want 3", len(escalated.Cases))
+	}
+	for _, c := range escalated.Cases {
+		if !c.UpdatedAt.Equal(transitionTime) {
+			t.Fatalf("escalated case %q updated_at=%v, want current transition time %v", c.ID, c.UpdatedAt, transitionTime)
+		}
+	}
 }
 
 func TestRebuildMissingDefinitionFails(t *testing.T) {
@@ -138,7 +153,7 @@ func TestRebuildMissingDefinitionFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng, err := engine.New(st, defs, engine.DemoGuards(), nil, nil)
+	eng, err := engine.New(st, defs, engine.DemoGuards(), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,17 +165,15 @@ func TestRebuildMissingDefinitionFails(t *testing.T) {
 
 func TestRebuildArmFailurePropagates(t *testing.T) {
 	ctx := context.Background()
-	st := openCmdStore(t)
+	past := time.Now().Add(-2 * time.Hour)
+	st := openCmdStoreWithOptions(t, store.StoreOptions{Now: func() time.Time { return past }})
 	wfPath := writeShortSLAWorkflow(t)
 	def, err := engine.LoadFile(wfPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	past := time.Now().Add(-2 * time.Hour)
-	st.Now = func() time.Time { return past }
-
-	eng, err := engine.New(st, []engine.Definition{def}, engine.NewGuardRegistry(), seqIDs(), nil)
+	eng, err := engine.New(st, []engine.Definition{def}, engine.NewGuardRegistry(), seqIDs(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,9 +219,39 @@ func TestClassifyBreach(t *testing.T) {
 	}
 }
 
+func TestReconcileArmWarningUsesInjectedLogger(t *testing.T) {
+	sched, err := scheduler.New(scheduler.Options{
+		Handler: func(context.Context, scheduler.Timer) scheduler.Result { return scheduler.Done() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stopCmdSched(t, sched) })
+
+	var logs bytes.Buffer
+	reconciler := &slaReconciler{sched: sched, logger: log.New(&logs, "", 0)}
+	reconciler.ReconcileCommitted(store.Case{
+		ID: "case-warning", Version: 2, UpdatedAt: time.Now(),
+	}, &engine.SLASpec{Duration: time.Hour, Target: "escalated"})
+
+	if got := logs.String(); !strings.Contains(got, "warden: reconcile arm case=case-warning") ||
+		!strings.Contains(got, scheduler.ErrInvalid.Error()) {
+		t.Fatalf("reconcile warning = %q", got)
+	}
+}
+
 func openCmdStore(t *testing.T) *store.SQLiteStore {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "warden.db"), filepath.Join("..", "..", "migrations"))
+	return openCmdStoreWithOptions(t, store.StoreOptions{})
+}
+
+func openCmdStoreWithOptions(t *testing.T, opts store.StoreOptions) *store.SQLiteStore {
+	t.Helper()
+	st, err := store.OpenWithOptions(
+		filepath.Join(t.TempDir(), "warden.db"),
+		filepath.Join("..", "..", "migrations"),
+		opts,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}

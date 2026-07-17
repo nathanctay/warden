@@ -12,7 +12,8 @@ import (
 )
 
 type slaReconciler struct {
-	sched *scheduler.Scheduler
+	sched  *scheduler.Scheduler
+	logger *log.Logger
 }
 
 func (r *slaReconciler) ReconcileCommitted(c store.Case, spec *engine.SLASpec) {
@@ -29,7 +30,9 @@ func (r *slaReconciler) ReconcileCommitted(c store.Case, spec *engine.SLASpec) {
 		Target:      spec.Target,
 	})
 	if err != nil && !errors.Is(err, scheduler.ErrStopped) {
-		log.Printf("warden: reconcile arm case=%s: %v", c.ID, err)
+		if r.logger != nil {
+			r.logger.Printf("warden: reconcile arm case=%s: %v", c.ID, err)
+		}
 	}
 }
 

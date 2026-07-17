@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -26,10 +27,14 @@ type Server struct {
 	engine *engine.Engine
 	store  store.EventStore
 	mux    *http.ServeMux
+	logger *log.Logger
 }
 
-func NewServer(eng *engine.Engine, st store.EventStore) *Server {
-	s := &Server{engine: eng, store: st, mux: http.NewServeMux()}
+func NewServer(eng *engine.Engine, st store.EventStore, logger *log.Logger) *Server {
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
+	s := &Server{engine: eng, store: st, mux: http.NewServeMux(), logger: logger}
 	s.routes()
 	return s
 }
@@ -49,11 +54,11 @@ func (s *Server) routes() {
 func (s *Server) handleCreateCase(w http.ResponseWriter, r *http.Request) {
 	var req createCaseRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if req.Workflow == "" || req.Actor == "" {
-		writeError(w, http.StatusBadRequest, "workflow and actor are required")
+		s.writeError(w, http.StatusBadRequest, "workflow and actor are required")
 		return
 	}
 
@@ -61,7 +66,7 @@ func (s *Server) handleCreateCase(w http.ResponseWriter, r *http.Request) {
 	if version == 0 {
 		v, err := s.engine.ActiveWorkflowVersion(req.Workflow)
 		if err != nil {
-			writeErr(w, err)
+			s.writeErr(w, err)
 			return
 		}
 		version = v
@@ -74,16 +79,16 @@ func (s *Server) handleCreateCase(w http.ResponseWriter, r *http.Request) {
 		Data:            req.Data,
 	})
 	if err != nil {
-		writeErr(w, err)
+		s.writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, caseToResponse(c))
+	s.writeJSON(w, http.StatusCreated, caseToResponse(c))
 }
 
 func (s *Server) handleListCases(w http.ResponseWriter, r *http.Request) {
 	limit, err := parseLimit(r.URL.Query().Get("limit"), defaultListLimit, maxListLimit)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -95,7 +100,7 @@ func (s *Server) handleListCases(w http.ResponseWriter, r *http.Request) {
 	if raw := r.URL.Query().Get("cursor"); raw != "" {
 		updatedAt, id, err := decodeListCursor(raw)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid cursor")
+			s.writeError(w, http.StatusBadRequest, "invalid cursor")
 			return
 		}
 		filter.CursorUpdatedAt = updatedAt
@@ -104,7 +109,7 @@ func (s *Server) handleListCases(w http.ResponseWriter, r *http.Request) {
 
 	page, err := s.store.ListCases(r.Context(), filter)
 	if err != nil {
-		writeErr(w, err)
+		s.writeErr(w, err)
 		return
 	}
 
@@ -112,26 +117,26 @@ func (s *Server) handleListCases(w http.ResponseWriter, r *http.Request) {
 	for _, c := range page.Cases {
 		items = append(items, caseToResponse(c))
 	}
-	writePage(w, items, encodeListCursor(page))
+	s.writePage(w, items, encodeListCursor(page))
 }
 
 func (s *Server) handleGetCase(w http.ResponseWriter, r *http.Request) {
 	c, err := s.store.GetCase(r.Context(), r.PathValue("id"))
 	if err != nil {
-		writeErr(w, err)
+		s.writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, caseToResponse(c))
+	s.writeJSON(w, http.StatusOK, caseToResponse(c))
 }
 
 func (s *Server) handleTransition(w http.ResponseWriter, r *http.Request) {
 	var req transitionRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if req.To == "" || req.Actor == "" || req.ExpectedVersion < 1 {
-		writeError(w, http.StatusBadRequest, "to, actor, and expected_version are required")
+		s.writeError(w, http.StatusBadRequest, "to, actor, and expected_version are required")
 		return
 	}
 
@@ -144,16 +149,16 @@ func (s *Server) handleTransition(w http.ResponseWriter, r *http.Request) {
 		ExpectedVersion: req.ExpectedVersion,
 	})
 	if err != nil {
-		writeErr(w, err)
+		s.writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, caseToResponse(c))
+	s.writeJSON(w, http.StatusOK, caseToResponse(c))
 }
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	limit, err := parseLimit(r.URL.Query().Get("limit"), defaultHistoryLimit, maxHistoryLimit)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -161,7 +166,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	if raw := r.URL.Query().Get("cursor"); raw != "" {
 		afterID, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || afterID < 0 {
-			writeError(w, http.StatusBadRequest, "invalid cursor")
+			s.writeError(w, http.StatusBadRequest, "invalid cursor")
 			return
 		}
 		filter.AfterID = afterID
@@ -169,7 +174,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 
 	page, err := s.store.History(r.Context(), r.PathValue("id"), filter)
 	if err != nil {
-		writeErr(w, err)
+		s.writeErr(w, err)
 		return
 	}
 
@@ -181,10 +186,15 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	if page.HasMore {
 		next = strconv.FormatInt(page.NextAfterID, 10)
 	}
-	writePage(w, items, next)
+	s.writePage(w, items, next)
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	ct := r.Header.Get("Content-Type")
+	media, _, _ := strings.Cut(ct, ";")
+	if strings.TrimSpace(strings.ToLower(media)) != "application/json" {
+		return fmt.Errorf("Content-Type must be application/json")
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
@@ -237,27 +247,34 @@ func decodeListCursor(raw string) (updatedAt int64, id string, err error) {
 		return 0, "", fmt.Errorf("invalid cursor")
 	}
 	updatedAt, err = strconv.ParseInt(updatedAtStr, 10, 64)
-	if err != nil || updatedAt <= 0 {
+	if err != nil {
 		return 0, "", fmt.Errorf("invalid cursor")
 	}
 	return updatedAt, id, nil
 }
 
-func writePage(w http.ResponseWriter, items any, nextCursor string) {
+func (s *Server) writePage(w http.ResponseWriter, items any, nextCursor string) {
 	raw, err := json.Marshal(items)
 	if err != nil {
-		writeErr(w, err)
+		s.writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, pageResponse{Items: raw, NextCursor: nextCursor})
+	s.writeJSON(w, http.StatusOK, pageResponse{Items: raw, NextCursor: nextCursor})
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
+func (s *Server) writeJSON(w http.ResponseWriter, status int, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		s.logger.Printf("api: marshal response: %v", err)
+		b = []byte(`{"error":"internal server error"}`)
+		status = http.StatusInternalServerError
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(b)
+	_, _ = w.Write([]byte("\n"))
 }
 
-func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, errorResponse{Error: msg})
+func (s *Server) writeError(w http.ResponseWriter, status int, msg string) {
+	s.writeJSON(w, status, errorResponse{Error: msg})
 }

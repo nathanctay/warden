@@ -2,7 +2,6 @@ package api
 
 import (
 	"errors"
-	"log"
 	"net/http"
 
 	"github.com/nathanctay/warden/internal/engine"
@@ -28,12 +27,12 @@ func httpStatus(err error) int {
 	}
 }
 
-func writeErr(w http.ResponseWriter, err error) {
+func (s *Server) writeErr(w http.ResponseWriter, err error) {
 	status := httpStatus(err)
 	if status >= 500 {
-		log.Printf("internal error: %v", err)
-		writeError(w, status, "internal server error")
+		s.logger.Printf("api: internal error: %v", err)
+		s.writeError(w, status, "internal server error")
 		return
 	}
-	writeError(w, status, err.Error())
+	s.writeError(w, status, err.Error())
 }

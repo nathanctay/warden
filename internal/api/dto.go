@@ -47,7 +47,7 @@ type eventResponse struct {
 
 type pageResponse struct {
 	Items      json.RawMessage `json:"items"`
-	NextCursor string          `json:"next_cursor,omitempty"`
+	NextCursor string          `json:"next_cursor"`
 }
 
 type errorResponse struct {
