@@ -1,28 +1,39 @@
 # TODO
 
-Deferred work — not blocking the current MVP.
+Deferred work — not blocking the completed MVP / SLA slice.
 
-## Store
+## Stretch roadmap
 
-- [ ] Split `ErrConflict` into version-mismatch vs from-state-mismatch (or a structured conflict error)
-- [ ] Record a checksum of each applied migration file to detect silent edits
-- [ ] ListCases still sorts/filters in ways that can scan large tables under some filter+cursor combos; add covering indexes / plan checks if load grows (`002_list_index.sql` covers bare `ORDER BY updated_at, id`)
-- [ ] Consider `from_state NULL` instead of `''` for birth events if we outgrow the Go `string` convenience
-
-## API / auth
-
+- [ ] Second example workflow (business license) to prove genericity
+- [ ] PostgreSQL store driver (same `EventStore` interface as SQLite)
+  - [ ] `postgres.go` implementing `EventStore`
+  - [ ] Dialect-specific migrations or a migrator that supports both drivers
+- [ ] Role/permission model beyond a single `requires_role` string
+- [ ] Minimal admin UI for visualizing a case's transition history
+- [ ] Tamper-evident event log (hash-chained events)
+- [ ] General `on_enter` actions / durable outbox
 - [ ] Real authentication (replace trust-the-caller `actor`)
-- [ ] Field-level / role-gated data mutation policy if guards need trusted facts again
-- [ ] OpenAPI / richer validation messages
-- [ ] API test gaps (not a coverage gate): list cursor page-two round-trip, invalid cursors, history pagination, MaxBytesReader / oversized body, operational error → sanitized 500, cmd/warden graceful shutdown
+- [ ] Field-level / role-gated data mutation in a new workflow version (v3+), with explicit object-patch semantics; asserted roles are not a security boundary before real authentication
 
-## Scheduler (stretch)
+## Scheduler polish
 
 - [x] Heap-based SLA dispatcher (version-fenced declarative breach)
 - [x] Allow `sla_hours` / `on_sla_breach` in YAML
-- [ ] General `on_enter` actions / durable outbox (deferred)
+- [ ] Durable timers table (today: in-memory + restart rebuild)
+- [ ] Multi-process / leader election for scheduling
+- [x] Document the handler→`Stop` self-deadlock contract (handlers must not synchronously call `Stop`)
+- [x] Queue-saturation lag / rate-limited warning without dropping timers
+- [x] Injected operational logger in engine/scheduler/API/cmd
 
-## Postgres (stretch)
+## Store polish
 
-- [ ] `postgres.go` implementing the same `EventStore` interface
-- [ ] Dialect-specific migrations or a migrator that supports both drivers
+- [x] Structured version-mismatch vs from-state-mismatch conflicts with `errors.Is(ErrConflict)` compatibility
+- [x] Record and verify exact-byte migration checksums, including legacy trust-on-first-upgrade backfill
+- [x] ListCases filter/cursor indexes with query-plan and pagination checks
+- [x] Keep birth-event `from_state == ""`; state IDs are nonblank and NULL adds migration/domain complexity without current benefit
+- [x] Replace mutable `SQLiteStore.Now` with construction-time `OpenWithOptions` clock injection
+
+## API / cmd polish
+
+- [ ] OpenAPI / richer validation messages
+- [x] API/cmd integration gaps: cursor round-trips and invalid cursors, history pagination, oversized bodies, sanitized operational 500s, bind failure, and graceful shutdown

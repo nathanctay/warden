@@ -26,7 +26,20 @@ go.work.sum
 
 # env file
 .env
+.env.*
+!.env.example
+
+# SQLite runtime files (never commit local DBs)
+*.db
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+*-journal
 
 # Editor/IDE
 # .idea/
+
+# Local agent workflow state
+.superpowers/
 # .vscode/

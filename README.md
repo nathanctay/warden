@@ -70,14 +70,21 @@ Warden loads this, and from then on:
   decisions rather than applicant-writable boolean guards.
 - **Optional guards** are registered Go functions evaluated against
   **persisted** case data only; data updates are full replaces and are
-  only allowed on unguarded transitions.
+  only allowed on unguarded transitions. Field-level patching is deferred
+  to a new workflow version with an explicit object-patch contract; it will
+  not retroactively change v1/v2 behavior.
 - **Optimistic concurrency:** transitions require `expected_version`.
 - **SLA:** optional `sla_hours` + `on_sla_breach.to` on a state. Breach is a
   version-fenced transition by actor `system:scheduler` (role `system`).
-  General `on_enter` actions are not implemented yet.
+  A saturated worker queue retains due timers and emits rate-limited lag
+  warnings. General `on_enter` actions are not implemented yet.
 - **State only changes via an event.** Every transition is appended to an
   event log. Current state is a projection updated in the same
   transaction. The log is the audit trail.
+- **Applied migrations are checked at startup.** Warden records SHA-256 of
+  the exact migration bytes and rejects edited or missing applied files.
+  Existing databases establish their checksum baseline on the first
+  checksum-aware open, so earlier edits cannot be detected retroactively.
 
 Two workflow definitions (a building permit and a business license, say)
 run through the same engine binary with no code differences between them.
@@ -118,7 +125,8 @@ One Go module at the repo root; packages live under `internal/`:
   pool; min-heap by next attempt time; version-fenced declarative breach.
 - **`internal/api/`** — the REST layer: create a case, attempt a transition,
   fetch a case's history.
-- **`workflows/`** — example workflow definitions (`building_permit.yaml`)
+- **`workflows/`** — versioned example workflow definitions (`building_permit.yaml`
+  and `building_permit_v2.yaml`)
   used as fixtures and demos (data, not a Go package).
 
 ## Non-goals
@@ -146,7 +154,9 @@ go run ./cmd/warden --workflows workflows --db warden.db
 
 Defaults to `127.0.0.1:8080` (loopback only). Actor identity is a
 trust-the-caller string for now (e.g. `staff:tom`). Omit
-`workflow_version` to use the highest loaded version for that name.
+`workflow_version` to use the highest loaded version for that name. Role
+checks enforce workflow rules, but asserted roles are not an authentication
+or security boundary.
 
 ```bash
 # create a case
@@ -194,6 +204,7 @@ system where "the audit log is wrong" is not an acceptable failure mode.
 - [ ] Minimal admin UI for visualizing a case's transition history
 - [ ] Tamper-evident event log (hash-chained events)
 - [ ] General `on_enter` actions / durable outbox
+- [ ] Field-level / role-gated object patching in a new workflow version
 
 ## License
 

@@ -1,0 +1,35 @@
+name: building_permit
+version: 2
+initial: submitted
+
+states:
+  - id: submitted
+    transitions:
+      - to: under_review
+        requires_role: staff
+
+  - id: under_review
+    sla_hours: 48
+    on_sla_breach:
+      to: escalated
+    transitions:
+      - to: needs_correction
+        requires_role: staff
+      - to: approved
+        requires_role: staff
+      - to: escalated
+        requires_role: system
+
+  - id: needs_correction
+    transitions:
+      - to: under_review
+
+  - id: escalated
+    transitions:
+      - to: approved
+        requires_role: staff
+      - to: needs_correction
+        requires_role: staff
+
+  - id: approved
+    terminal: true
