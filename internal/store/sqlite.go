@@ -2,13 +2,16 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -39,13 +42,15 @@ var (
 )
 
 type SQLiteStore struct {
-	db *sql.DB
-
-	// Now, if set, is used instead of time.Now for event/case timestamps.
-	Now func() time.Time
+	db    *sql.DB
+	clock func() time.Time
 }
 
 func Open(path, migrationsDir string) (*SQLiteStore, error) {
+	return OpenWithOptions(path, migrationsDir, StoreOptions{Now: time.Now})
+}
+
+func OpenWithOptions(path, migrationsDir string, opts StoreOptions) (*SQLiteStore, error) {
 	dsn, err := buildDSN(path)
 	if err != nil {
 		return nil, err
@@ -71,7 +76,11 @@ func Open(path, migrationsDir string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("store: ping sqlite: %w", err)
 	}
 
-	s := &SQLiteStore{db: db}
+	clock := opts.Now
+	if clock == nil {
+		clock = time.Now
+	}
+	s := &SQLiteStore{db: db, clock: clock}
 	if err := s.migrate(migrationsDir); err != nil {
 		db.Close()
 		return nil, err
@@ -139,76 +148,175 @@ func (s *SQLiteStore) Close() error {
 }
 
 func (s *SQLiteStore) now() time.Time {
-	if s.Now != nil {
-		return s.Now().UTC()
-	}
-	return time.Now().UTC()
+	return s.clock().UTC()
 }
 
 func (s *SQLiteStore) migrate(dir string) error {
-	if _, err := s.db.Exec(`
-		CREATE TABLE IF NOT EXISTS schema_migrations (
-			name TEXT PRIMARY KEY,
-			applied_at INTEGER NOT NULL
-		)
-	`); err != nil {
-		return fmt.Errorf("store: create schema_migrations: %w", err)
+	type migrationFile struct {
+		name     string
+		body     []byte
+		checksum string
 	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: begin migrations: %w", err)
+	}
+	defer tx.Rollback()
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("store: read migrations dir: %w", err)
 	}
-
+	files := make([]migrationFile, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
 			continue
 		}
-
 		body, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
 			return fmt.Errorf("store: read migration %s: %w", entry.Name(), err)
 		}
+		files = append(files, migrationFile{
+			name:     entry.Name(),
+			body:     body,
+			checksum: migrationChecksum(body),
+		})
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].name < files[j].name })
 
-		tx, err := s.db.Begin()
-		if err != nil {
-			return fmt.Errorf("store: begin migration %s: %w", entry.Name(), err)
-		}
-
-		var applied string
-		err = tx.QueryRow(
-			`SELECT name FROM schema_migrations WHERE name = ?`,
-			entry.Name(),
-		).Scan(&applied)
-		if err == nil {
-			tx.Rollback()
-			continue
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			tx.Rollback()
-			return fmt.Errorf("store: check migration %s: %w", entry.Name(), err)
-		}
-
-		if _, err := tx.Exec(string(body)); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("store: apply migration %s: %w", entry.Name(), err)
-		}
-
-		if _, err := tx.Exec(
-			`INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)`,
-			entry.Name(),
-			s.now().UnixNano(),
-		); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("store: record migration %s: %w", entry.Name(), err)
-		}
-
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("store: commit migration %s: %w", entry.Name(), err)
+	if _, err := tx.Exec(`
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			name TEXT PRIMARY KEY,
+			applied_at INTEGER NOT NULL,
+			checksum TEXT
+		)
+	`); err != nil {
+		return fmt.Errorf("store: create schema_migrations: %w", err)
+	}
+	hasChecksum, err := migrationTableHasChecksum(tx)
+	if err != nil {
+		return err
+	}
+	if !hasChecksum {
+		if _, err := tx.Exec(`ALTER TABLE schema_migrations ADD COLUMN checksum TEXT`); err != nil {
+			return fmt.Errorf("store: add schema_migrations checksum: %w", err)
 		}
 	}
 
+	applied := make(map[string]sql.NullString)
+	rows, err := tx.Query(`SELECT name, checksum FROM schema_migrations`)
+	if err != nil {
+		return fmt.Errorf("store: list applied migrations: %w", err)
+	}
+	for rows.Next() {
+		var name string
+		var checksum sql.NullString
+		if err := rows.Scan(&name, &checksum); err != nil {
+			rows.Close()
+			return fmt.Errorf("store: scan applied migration: %w", err)
+		}
+		applied[name] = checksum
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("store: close applied migrations: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("store: iterate applied migrations: %w", err)
+	}
+
+	available := make(map[string]struct{}, len(files))
+	for _, file := range files {
+		available[file.name] = struct{}{}
+	}
+	for name := range applied {
+		if _, ok := available[name]; !ok {
+			return fmt.Errorf("store: applied migration %s is missing from migrations directory", name)
+		}
+	}
+
+	for _, file := range files {
+		recordedChecksum, exists := applied[file.name]
+		if exists {
+			if !recordedChecksum.Valid {
+				result, err := tx.Exec(
+					`UPDATE schema_migrations SET checksum = ? WHERE name = ? AND checksum IS NULL`,
+					file.checksum,
+					file.name,
+				)
+				if err != nil {
+					return fmt.Errorf("store: backfill migration %s checksum: %w", file.name, err)
+				}
+				updated, err := result.RowsAffected()
+				if err != nil {
+					return fmt.Errorf("store: backfill migration %s checksum rows affected: %w", file.name, err)
+				}
+				if updated != 1 {
+					return fmt.Errorf("store: backfill migration %s checksum updated %d rows, want 1", file.name, updated)
+				}
+			} else if recordedChecksum.String != file.checksum {
+				return fmt.Errorf("store: migration %s checksum mismatch: recorded %s, current %s", file.name, recordedChecksum.String, file.checksum)
+			}
+			continue
+		}
+
+		if _, err := tx.Exec(string(file.body)); err != nil {
+			return fmt.Errorf("store: apply migration %s: %w", file.name, err)
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO schema_migrations (name, applied_at, checksum) VALUES (?, ?, ?)`,
+			file.name,
+			s.now().UnixNano(),
+			file.checksum,
+		); err != nil {
+			return fmt.Errorf("store: record migration %s: %w", file.name, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit migrations: %w", err)
+	}
 	return nil
+}
+
+func migrationChecksum(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+func migrationTableHasChecksum(tx *sql.Tx) (bool, error) {
+	rows, err := tx.Query(`PRAGMA table_info(schema_migrations)`)
+	if err != nil {
+		return false, fmt.Errorf("store: inspect schema_migrations: %w", err)
+	}
+
+	hasChecksum := false
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, columnType string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			if closeErr := rows.Close(); closeErr != nil {
+				err = errors.Join(err, fmt.Errorf("close schema_migrations columns: %w", closeErr))
+			}
+			return false, fmt.Errorf("store: scan schema_migrations column: %w", err)
+		}
+		if name == "checksum" {
+			hasChecksum = true
+		}
+	}
+	iterationErr := rows.Err()
+	closeErr := rows.Close()
+	if iterationErr != nil {
+		if closeErr != nil {
+			iterationErr = errors.Join(iterationErr, fmt.Errorf("close schema_migrations columns: %w", closeErr))
+		}
+		return false, fmt.Errorf("store: iterate schema_migrations columns: %w", iterationErr)
+	}
+	if closeErr != nil {
+		return false, fmt.Errorf("store: close schema_migrations columns: %w", closeErr)
+	}
+	return hasChecksum, nil
 }
 
 func (s *SQLiteStore) CreateCase(ctx context.Context, c Case, e Event) (Case, error) {
@@ -305,8 +413,25 @@ func (s *SQLiteStore) AppendTransition(ctx context.Context, caseID string, expec
 		return Case{}, fmt.Errorf("store: append transition: load case: %w", err)
 	}
 
-	if version != expectedVersion || state != e.FromState {
-		return Case{}, ErrConflict
+	if version != expectedVersion {
+		return Case{}, &ConflictError{
+			Kind:            ConflictVersionMismatch,
+			CaseID:          caseID,
+			ExpectedVersion: expectedVersion,
+			ActualVersion:   version,
+			ExpectedState:   e.FromState,
+			ActualState:     state,
+		}
+	}
+	if state != e.FromState {
+		return Case{}, &ConflictError{
+			Kind:            ConflictFromStateMismatch,
+			CaseID:          caseID,
+			ExpectedVersion: expectedVersion,
+			ActualVersion:   version,
+			ExpectedState:   e.FromState,
+			ActualState:     state,
+		}
 	}
 
 	data := json.RawMessage(currentData)
@@ -345,7 +470,7 @@ func (s *SQLiteStore) AppendTransition(ctx context.Context, caseID string, expec
 		return Case{}, fmt.Errorf("store: append transition: rows affected: %w", err)
 	}
 	if n != 1 {
-		return Case{}, ErrConflict
+		return Case{}, fmt.Errorf("store: append transition: invariant: updated %d case rows, want 1", n)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -383,9 +508,10 @@ func (s *SQLiteStore) ListCases(ctx context.Context, filter ListFilter) (ListPag
 	if err := validatePageLimit(filter.Limit); err != nil {
 		return ListPage{}, fmt.Errorf("store: list cases: %w", err)
 	}
-	if (filter.CursorID == "") != (filter.CursorUpdatedAt == 0) {
+	if filter.CursorID == "" && filter.CursorUpdatedAt != 0 {
 		return ListPage{}, fmt.Errorf("store: list cases: cursor fields must both be set or both empty: %w", ErrInvalid)
 	}
+	// When CursorID is set, CursorUpdatedAt may be any int64 (including pre-1970).
 
 	var b strings.Builder
 	args := make([]any, 0, 8)

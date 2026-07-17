@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -16,6 +17,41 @@ var (
 
 // MaxPageSize is the hard upper bound for ListCases / History limits.
 const MaxPageSize = 1000
+
+type ConflictKind string
+
+const (
+	ConflictVersionMismatch   ConflictKind = "version_mismatch"
+	ConflictFromStateMismatch ConflictKind = "from_state_mismatch"
+)
+
+type ConflictError struct {
+	Kind            ConflictKind
+	CaseID          string
+	ExpectedVersion int
+	ActualVersion   int
+	ExpectedState   string
+	ActualState     string
+}
+
+func (e *ConflictError) Error() string {
+	switch e.Kind {
+	case ConflictVersionMismatch:
+		return fmt.Sprintf("store: case %q version mismatch: expected %d, actual %d", e.CaseID, e.ExpectedVersion, e.ActualVersion)
+	case ConflictFromStateMismatch:
+		return fmt.Sprintf("store: case %q from-state mismatch: expected %q, actual %q", e.CaseID, e.ExpectedState, e.ActualState)
+	default:
+		return fmt.Sprintf("store: case %q conflict", e.CaseID)
+	}
+}
+
+func (e *ConflictError) Unwrap() error {
+	return ErrConflict
+}
+
+type StoreOptions struct {
+	Now func() time.Time
+}
 
 type EventStore interface {
 	CreateCase(ctx context.Context, c Case, e Event) (Case, error)
