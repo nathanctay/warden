@@ -14,6 +14,7 @@ import (
 
 	"github.com/nathanctay/warden/internal/api"
 	"github.com/nathanctay/warden/internal/engine"
+	"github.com/nathanctay/warden/internal/scheduler"
 	"github.com/nathanctay/warden/internal/store"
 )
 
@@ -42,10 +43,35 @@ func run() error {
 		return fmt.Errorf("load workflows: %w", err)
 	}
 
-	eng, err := engine.New(st, defs, engine.DemoGuards(), nil)
+	// Wiring cycle: scheduler first with handler closing over eng; assign eng;
+	// set reconciler; rebuild; Start. Handler is not invoked before Start.
+	var eng *engine.Engine
+	sched, err := scheduler.New(scheduler.Options{
+		Handler: func(ctx context.Context, t scheduler.Timer) scheduler.Result {
+			return breachOutcome(eng)(ctx, t)
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("new scheduler: %w", err)
+	}
+
+	eng, err = engine.New(st, defs, engine.DemoGuards(), nil, &slaReconciler{sched: sched})
 	if err != nil {
 		return fmt.Errorf("new engine: %w", err)
 	}
+
+	ctx := context.Background()
+	if err := rebuildSLATimers(ctx, st, eng, sched); err != nil {
+		return fmt.Errorf("rebuild SLA timers: %w", err)
+	}
+	sched.Start()
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := sched.Stop(stopCtx); err != nil {
+			log.Printf("warden: scheduler stop: %v", err)
+		}
+	}()
 
 	httpSrv := &http.Server{
 		Addr:              *addr,
@@ -67,11 +93,11 @@ func run() error {
 		errCh <- nil
 	}()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	select {
-	case <-ctx.Done():
+	case <-sigCtx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
