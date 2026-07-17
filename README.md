@@ -72,8 +72,9 @@ Warden loads this, and from then on:
   **persisted** case data only; data updates are full replaces and are
   only allowed on unguarded transitions.
 - **Optimistic concurrency:** transitions require `expected_version`.
-- **SLA / `on_enter` are not implemented yet.** Definitions that include
-  those fields are rejected until the scheduler/actions land.
+- **SLA:** optional `sla_hours` + `on_sla_breach.to` on a state. Breach is a
+  version-fenced transition by actor `system:scheduler` (role `system`).
+  General `on_enter` actions are not implemented yet.
 - **State only changes via an event.** Every transition is appended to an
   event log. Current state is a projection updated in the same
   transaction. The log is the audit trail.
@@ -113,9 +114,8 @@ One Go module at the repo root; packages live under `internal/`:
   the MVP (zero ops, fine for a single process). The store is behind an
   interface so a PostgreSQL driver can land later without touching the
   engine.
-- **`internal/scheduler/`** — SLA tracking (stretch). A single dispatcher
-  goroutine will hold a min-heap of deadlines rather than spawning one
-  goroutine per timer.
+- **`internal/scheduler/`** — SLA tracking. One dispatcher + bounded worker
+  pool; min-heap by next attempt time; version-fenced declarative breach.
 - **`internal/api/`** — the REST layer: create a case, attempt a transition,
   fetch a case's history.
 - **`workflows/`** — example workflow definitions (`building_permit.yaml`)
@@ -187,12 +187,13 @@ system where "the audit log is wrong" is not an acceptable failure mode.
 
 **Stretch**
 
-- [ ] SLA scheduler with heap-based dispatch and escalation actions
+- [x] SLA scheduler with heap-based dispatch and escalation actions
 - [ ] Second example workflow (business license) to prove genericity
 - [ ] PostgreSQL store driver (same `EventStore` interface as SQLite)
 - [ ] Role/permission model beyond a single `requires_role` string
 - [ ] Minimal admin UI for visualizing a case's transition history
 - [ ] Tamper-evident event log (hash-chained events)
+- [ ] General `on_enter` actions / durable outbox
 
 ## License
 

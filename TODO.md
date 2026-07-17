@@ -14,11 +14,13 @@ Deferred work — not blocking the current MVP.
 - [ ] Real authentication (replace trust-the-caller `actor`)
 - [ ] Field-level / role-gated data mutation policy if guards need trusted facts again
 - [ ] OpenAPI / richer validation messages
+- [ ] API test gaps (not a coverage gate): list cursor page-two round-trip, invalid cursors, history pagination, MaxBytesReader / oversized body, operational error → sanitized 500, cmd/warden graceful shutdown
 
 ## Scheduler (stretch)
 
-- [ ] Heap-based SLA dispatcher
-- [ ] Allow `sla_hours` / `on_sla_breach` / `on_enter` in YAML once implemented
+- [x] Heap-based SLA dispatcher (version-fenced declarative breach)
+- [x] Allow `sla_hours` / `on_sla_breach` in YAML
+- [ ] General `on_enter` actions / durable outbox (deferred)
 
 ## Postgres (stretch)
 

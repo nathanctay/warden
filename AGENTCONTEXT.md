@@ -19,7 +19,7 @@ README is the product brief. This file is the engineering memory.
 cmd/warden/           wires store + engine + api HTTP server
 internal/engine/      state machine (implemented)
 internal/store/       EventStore interface + SQLite impl (implemented)
-internal/scheduler/   SLA timers (stub, stretch)
+internal/scheduler/   SLA timers (implemented: heap + worker + declarative breach)
 internal/api/         REST HTTP (implemented)
 migrations/           ordered *.sql applied by the store
 workflows/            YAML defs (building_permit.yaml)
@@ -140,11 +140,12 @@ Implemented MVP state machine.
 
 - Required: `name`, `version` (>=1), `initial`, `states`
 - Optional: `create_requires_role` (default: any non-blank actor may create)
-- Unsupported fields (`on_enter`, `sla_hours`, `on_sla_breach`, …) rejected by strict decode
+- Unsupported fields (`on_enter`, …) rejected by strict decode until implemented
+- Optional per-state SLA: `sla_hours` + `on_sla_breach.to` (both or neither); forbidden on terminal; hours `1..MaxSLAHours`; breach edge must exist, no guard, `requires_role` empty or `system`
 - No self-transitions; no duplicate `to` in one state; non-terminal must have transitions; terminal none
 - Unreachable states rejected; names trimmed, case-sensitive
 - `LoadDir` / `LoadFile` = parse + structural validate only
-- `New(store, defs, guards, ids)` binds guards, fails on missing guard names, freezes compiled defs
+- `New(store, defs, guards, ids, reconciler)` binds guards, fails on missing guard names, freezes compiled defs; reconciler may be nil
 
 ### Runtime behavior
 
@@ -158,14 +159,31 @@ Implemented MVP state machine.
 - `GuardContext` exposes `Current` + optional `ProposedData` (informational); slices are cloned before guard runs
 - Malformed JSON in create/transition data → `ErrInvalid` before guards/store
 - YAML files must be a single document (extra `---` docs rejected)
+- Post-commit `CommitReconciler.ReconcileCommitted(case, *SLASpec)` (nil spec = cancel); must not affect create/transition success
+- `ResolveSLA(case)` uses pinned workflow version; missing def → error
+- `ApplySLABreach` is a version-fenced `system:scheduler` transition
 
 ### Demo workflow
 
-`workflows/building_permit.yaml` + empty `DemoGuards()`. Approval is staff role only (no applicant-writable guard flags).
+`workflows/building_permit.yaml` + empty `DemoGuards()`. Approval is staff role only. `under_review` has a 48h SLA breaching to `escalated` via `requires_role: system`.
 
-### Not in engine MVP
+### Not in engine yet
 
-- Executing `on_enter` / SLA (rejected in YAML until implemented)
+- General `on_enter` actions / outbox delivery
+
+## Scheduler (`internal/scheduler`)
+
+- One dispatcher + bounded worker queue (default 1 worker); handlers never run on the dispatcher loop
+- Timers are version-fenced (`CaseID`, `State`, `CaseVersion`, `EnteredAt`, `Deadline`, `Target`) plus internal `generation` / `NextAttemptAt`
+- Heap orders by `NextAttemptAt` (retries), not only original `Deadline`
+- Indefinite capped exponential backoff on operational failures; Done/stale/permanent remove the timer
+- Full worker queue: due timers stay tracked and are retried soon (not dropped)
+- Generation fencing discards canceled/replaced work already in the queue
+- Lifecycle: `Start`/`Stop` idempotent; workers start in `Start` (not `New`); `Arm` before Start buffers; `Arm` after Stop → `ErrStopped`; `Stop(ctx)` cancels a scheduler-owned context, discards queued jobs, and all `Stop` callers wait on one completion channel
+- Handler returns `Result{Outcome, Err}`; retries log with rate limiting; unknown outcomes removed
+- Injectable `Clock` + `NewWaitTimer`
+- Does **not** import engine defs; cmd rebuild pages cases and calls `ResolveSLA` then `Arm` before `Start`
+- `ApplySLABreach` also checks the pinned SLA target matches the timer target
 
 ## API (`internal/api`)
 
@@ -192,16 +210,17 @@ Applied: guard failures no longer unwrap store sentinels into 404; store `MaxPag
 
 - Default addr **`127.0.0.1:8080`** (loopback)
 - `http.Server` timeouts + graceful shutdown on SIGINT/SIGTERM
+- Wires scheduler before HTTP: construct scheduler (handler closes over `eng`) → `engine.New` with reconciler → paginated rebuild → `Start` → serve; shutdown stops HTTP then scheduler
 - `run() error` so `defer store.Close()` always runs
 - Flags: `--workflows`, `--db`, `--migrations`, `--addr`
 
 ### Demo trust model
 
-`building_permit` approval is **staff role only** (no applicant-writable guard flags).
+`building_permit` approval is **staff role only**. SLA escalation uses actor `system:scheduler` (role `system`).
 
 ## Scheduler status
 
-Stretch — not started.
+Implemented for declarative SLA breach. Deferred: general `on_enter` / outbox, durable timers table, multi-process.
 
 ## Commands
 
