@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/nathanctay/warden/internal/api"
+	"github.com/nathanctay/warden/internal/auth"
 	"github.com/nathanctay/warden/internal/engine"
 	"github.com/nathanctay/warden/internal/store"
 	"github.com/nathanctay/warden/internal/ui"
@@ -28,7 +29,8 @@ func TestCreateTransitionHistory(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := jsonRequest(http.MethodPost, "/cases",
-		`{"workflow":"building_permit","actor":"applicant:jane","data":{"applicant":"jane@example.com"}}`)
+		`{"workflow":"building_permit","data":{"applicant":"jane@example.com"}}`)
+	req.Header.Set("X-Test-Actor", "applicant:jane")
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status=%d body=%s", rec.Code, rec.Body.String())
@@ -48,7 +50,8 @@ func TestCreateTransitionHistory(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	req = jsonRequest(http.MethodPost, "/cases/"+created.ID+"/transition",
-		`{"to":"under_review","actor":"staff:tom","expected_version":1}`)
+		`{"to":"under_review","expected_version":1}`)
+	req.Header.Set("X-Test-Actor", "staff:tom")
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("transition status=%d body=%s", rec.Code, rec.Body.String())
@@ -56,7 +59,8 @@ func TestCreateTransitionHistory(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	req = jsonRequest(http.MethodPost, "/cases/"+created.ID+"/transition",
-		`{"to":"approved","actor":"applicant:jane","expected_version":2}`)
+		`{"to":"approved","expected_version":2}`)
+	req.Header.Set("X-Test-Actor", "applicant:jane")
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("applicant approve status=%d body=%s", rec.Code, rec.Body.String())
@@ -64,7 +68,8 @@ func TestCreateTransitionHistory(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	req = jsonRequest(http.MethodPost, "/cases/"+created.ID+"/transition",
-		`{"to":"approved","actor":"staff:tom","expected_version":1}`)
+		`{"to":"approved","expected_version":1}`)
+	req.Header.Set("X-Test-Actor", "staff:tom")
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("stale version status=%d body=%s", rec.Code, rec.Body.String())
@@ -91,7 +96,7 @@ func TestTrailingJSONRejected(t *testing.T) {
 	h := newTestHandler(t)
 	rec := httptest.NewRecorder()
 	req := jsonRequest(http.MethodPost, "/cases",
-		`{"workflow":"building_permit","actor":"applicant:jane"}{"x":1}`)
+		`{"workflow":"building_permit"}{"x":1}`)
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
@@ -104,7 +109,7 @@ func TestRejectsMissingAndNonJSONContentType(t *testing.T) {
 			h := newTestHandler(t)
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/cases", strings.NewReader(
-				`{"workflow":"building_permit","actor":"applicant:jane"}`,
+				`{"workflow":"building_permit"}`,
 			))
 			if contentType != "" {
 				req.Header.Set("Content-Type", contentType)
@@ -216,7 +221,7 @@ func TestHistoryPaginationAndFinalCursor(t *testing.T) {
 
 func TestRequestBodyLargerThanOneMiBRejected(t *testing.T) {
 	h := newTestHandler(t)
-	body := `{"workflow":"building_permit","actor":"applicant:jane","data":{"padding":"` +
+	body := `{"workflow":"building_permit","data":{"padding":"` +
 		strings.Repeat("x", (1<<20)+1) + `"}}`
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, jsonRequest(http.MethodPost, "/cases", body))
@@ -240,7 +245,7 @@ func TestGetMissingCase(t *testing.T) {
 
 func TestInternalErrorIsSanitizedAndLogged(t *testing.T) {
 	var logs bytes.Buffer
-	h := api.NewServer(nil, failingEventStore{err: errors.New("backend detail 8472")}, log.New(&logs, "", 0)).Handler()
+	h := withTestPrincipal(api.NewServer(nil, failingEventStore{err: errors.New("backend detail 8472")}, log.New(&logs, "", 0)).Handler())
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/cases/case-1", nil)
 
@@ -302,7 +307,7 @@ func TestNilLoggerDoesNotUsePackageGlobalLogger(t *testing.T) {
 		log.SetPrefix(previousPrefix)
 	})
 
-	h := api.NewServer(nil, failingEventStore{err: errors.New("backend unavailable")}, nil).Handler()
+	h := withTestPrincipal(api.NewServer(nil, failingEventStore{err: errors.New("backend unavailable")}, nil).Handler())
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cases/case-1", nil))
 
@@ -347,8 +352,9 @@ func jsonRequest(method, path, body string) *http.Request {
 func createCase(t *testing.T, h http.Handler) string {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, jsonRequest(http.MethodPost, "/cases",
-		`{"workflow":"building_permit","actor":"applicant:jane"}`))
+	req := jsonRequest(http.MethodPost, "/cases", `{"workflow":"building_permit"}`)
+	req.Header.Set("X-Test-Actor", "applicant:jane")
+	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -362,8 +368,10 @@ func createCase(t *testing.T, h http.Handler) string {
 func transitionCase(t *testing.T, h http.Handler, caseID, to, actor string, version int) {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	body := fmt.Sprintf(`{"to":%q,"actor":%q,"expected_version":%d}`, to, actor, version)
-	h.ServeHTTP(rec, jsonRequest(http.MethodPost, "/cases/"+caseID+"/transition", body))
+	body := fmt.Sprintf(`{"to":%q,"expected_version":%d}`, to, version)
+	req := jsonRequest(http.MethodPost, "/cases/"+caseID+"/transition", body)
+	req.Header.Set("X-Test-Actor", actor)
+	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("transition to %q status=%d body=%s", to, rec.Code, rec.Body.String())
 	}
@@ -426,7 +434,33 @@ func TestMountedUILeavesCasesAsJSON(t *testing.T) {
 	}
 }
 
+func TestBodyActorRejected(t *testing.T) {
+	h := newTestHandler(t)
+	rec := httptest.NewRecorder()
+	req := jsonRequest(http.MethodPost, "/cases",
+		`{"workflow":"building_permit","actor":"applicant:jane"}`)
+	req.Header.Set("X-Test-Actor", "applicant:jane")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s, want 400 for unknown actor field", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMissingPrincipalUnauthorized(t *testing.T) {
+	h := newRawAPIHandler(t)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cases", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status=%d, want 401", rec.Code)
+	}
+}
+
 func newTestHandler(t *testing.T) http.Handler {
+	t.Helper()
+	return withTestPrincipal(newRawAPIHandler(t))
+}
+
+func newRawAPIHandler(t *testing.T) http.Handler {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "warden.db"), filepath.Join("..", "..", "migrations"))
 	if err != nil {
@@ -443,4 +477,20 @@ func newTestHandler(t *testing.T) http.Handler {
 		t.Fatal(err)
 	}
 	return api.NewServer(eng, st, nil).Handler()
+}
+
+// withTestPrincipal injects an auth principal from X-Test-Actor (default applicant:jane).
+func withTestPrincipal(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		actor := r.Header.Get("X-Test-Actor")
+		if actor == "" {
+			actor = "applicant:jane"
+		}
+		ctx := auth.ContextWithPrincipal(r.Context(), auth.Principal{
+			UserID:   "test-user",
+			Username: "test",
+			Actor:    actor,
+		})
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
 }

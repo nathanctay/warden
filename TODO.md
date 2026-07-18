@@ -13,7 +13,13 @@ Deferred work — not blocking the completed MVP / SLA slice.
   - [ ] Later: demo create/transition behind `--enable-demo-actions` (UI-only; not API security)
 - [ ] Tamper-evident event log (hash-chained events)
 - [ ] General `on_enter` actions / durable outbox
-- [ ] Real authentication (replace trust-the-caller `actor`)
+- [x] Real authentication (approved design in AGENTCONTEXT)
+  - [x] Loopback-only listen; remove `--allow-insecure-remote`
+  - [x] `internal/auth` + `store` Repository impl + `migrations/004_auth.sql`
+  - [x] Argon2id (PHC, caps, concurrency bound) + sessions/throttle/CSRF
+  - [x] Remove body `actor`; principal from context
+  - [x] `warden user add` + viewer login gate (clear DOM on 401/logout; no write UI)
+  - [x] Auth polish: ErrNotFound vs ops errors, throttle admit, reject `system` HTTP actors, shared `internal/actor`, logout/cookie clock fixes
 - [ ] Field-level / role-gated data mutation in a new workflow version (v3+), with explicit object-patch semantics; asserted roles are not a security boundary before real authentication
 
 ## Scheduler polish

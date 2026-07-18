@@ -5,8 +5,17 @@
     skipLink: document.getElementById("skip-link"),
     main: document.getElementById("main"),
     announce: document.getElementById("announce"),
+    sessionLine: document.getElementById("session-line"),
+    logoutBtn: document.getElementById("logout-btn"),
+    viewLogin: document.getElementById("view-login"),
     viewList: document.getElementById("view-list"),
     viewDetail: document.getElementById("view-detail"),
+    loginTitle: document.getElementById("login-title"),
+    loginForm: document.getElementById("login-form"),
+    loginUsername: document.getElementById("login-username"),
+    loginPassword: document.getElementById("login-password"),
+    loginStatus: document.getElementById("login-status"),
+    loginSubmit: document.getElementById("login-submit"),
     listTitle: document.getElementById("list-title"),
     listStatus: document.getElementById("list-status"),
     caseRows: document.getElementById("case-rows"),
@@ -39,6 +48,7 @@
   }
 
   let restoreCaseId = ""
+  let session = null // { username, actor } | null
 
   function announce(msg) {
     els.announce.textContent = msg
@@ -108,30 +118,6 @@
     return { view: "list", caseId: "" }
   }
 
-  async function apiGet(url, signal) {
-    const res = await fetch(url, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      signal,
-    })
-    const textBody = await res.text()
-    let body = null
-    if (textBody) {
-      try {
-        body = JSON.parse(textBody)
-      } catch {
-        body = null
-      }
-    }
-    if (!res.ok) {
-      const msg = body && body.error ? body.error : "Request failed (" + res.status + ")"
-      const err = new Error(msg)
-      err.status = res.status
-      throw err
-    }
-    return body
-  }
-
   function abort(state) {
     if (state.controller) {
       state.controller.abort()
@@ -146,14 +132,119 @@
     updateListPager()
   }
 
+  function wipeSensitiveUI() {
+    cancelListRequests()
+    resetDetail()
+    listState.items = []
+    listState.cursor = ""
+    clearChildren(els.caseRows)
+    els.listMore.hidden = true
+    setStatus(els.listStatus, "", null)
+    els.caseData.textContent = ""
+    clearChildren(els.detailMeta)
+    clearChildren(els.timeline)
+    restoreCaseId = ""
+  }
+
+  function showLogin() {
+    els.viewLogin.hidden = false
+    els.viewList.hidden = true
+    els.viewDetail.hidden = true
+    els.logoutBtn.hidden = true
+    els.sessionLine.textContent = "Not signed in"
+  }
+
   function showList() {
+    els.viewLogin.hidden = true
     els.viewList.hidden = false
     els.viewDetail.hidden = true
   }
 
   function showDetail() {
+    els.viewLogin.hidden = true
     els.viewList.hidden = true
     els.viewDetail.hidden = false
+  }
+
+  function renderSession() {
+    if (!session) {
+      els.sessionLine.textContent = "Not signed in"
+      els.logoutBtn.hidden = true
+      return
+    }
+    els.sessionLine.textContent = session.username + " · " + session.actor
+    els.logoutBtn.hidden = false
+  }
+
+  async function apiJSON(url, options) {
+    const opts = options || {}
+    const res = await fetch(url, {
+      method: opts.method || "GET",
+      headers: Object.assign({ Accept: "application/json" }, opts.headers || {}),
+      body: opts.body,
+      credentials: "same-origin",
+      signal: opts.signal,
+    })
+    const textBody = await res.text()
+    let body = null
+    if (textBody) {
+      try {
+        body = JSON.parse(textBody)
+      } catch {
+        body = null
+      }
+    }
+    return { res, body }
+  }
+
+  async function requireSessionOrLogin() {
+    const { res, body } = await apiJSON("/auth/me")
+    if (res.status === 401) {
+      session = null
+      wipeSensitiveUI()
+      showLogin()
+      renderSession()
+      focusEl(els.loginTitle)
+      return false
+    }
+    if (!res.ok) {
+      session = null
+      wipeSensitiveUI()
+      showLogin()
+      setStatus(els.loginStatus, (body && body.error) || "Session check failed", "error")
+      renderSession()
+      return false
+    }
+    session = { username: body.username, actor: body.actor }
+    renderSession()
+    return true
+  }
+
+  async function handleUnauthorized() {
+    session = null
+    wipeSensitiveUI()
+    showLogin()
+    renderSession()
+    setStatus(els.loginStatus, "Session expired. Sign in again.", "error")
+    announce("Session expired")
+    focusEl(els.loginTitle)
+  }
+
+  async function apiGet(url, signal) {
+    const { res, body } = await apiJSON(url, { signal })
+    if (res.status === 401) {
+      await handleUnauthorized()
+      const err = new Error("unauthorized")
+      err.status = 401
+      throw err
+    }
+    if (!res.ok) {
+      const msg = body && body.error ? body.error : "Request failed (" + res.status + ")"
+      const err = new Error(msg)
+      err.status = res.status
+      throw err
+    }
+    return body
   }
 
   function focusListRestore() {
@@ -199,7 +290,6 @@
     if (!append) clearChildren(els.caseRows)
     for (const c of items) {
       const tr = document.createElement("tr")
-
       const idTd = document.createElement("td")
       const link = document.createElement("a")
       link.href = "#/cases/" + encodeURIComponent(c.id)
@@ -207,18 +297,13 @@
       link.dataset.caseId = c.id
       link.textContent = c.id
       idTd.appendChild(link)
-
-      const wfTd = text("td", c.workflow + " v" + c.workflow_version, "mono")
+      tr.appendChild(idTd)
+      tr.appendChild(text("td", c.workflow + " v" + c.workflow_version, "mono"))
       const stateTd = document.createElement("td")
       stateTd.appendChild(text("span", c.state, "state-pill"))
-      const verTd = text("td", String(c.version), "mono")
-      const updTd = text("td", formatTime(c.updated_at), "mono")
-
-      tr.appendChild(idTd)
-      tr.appendChild(wfTd)
       tr.appendChild(stateTd)
-      tr.appendChild(verTd)
-      tr.appendChild(updTd)
+      tr.appendChild(text("td", String(c.version), "mono"))
+      tr.appendChild(text("td", formatTime(c.updated_at), "mono"))
       els.caseRows.appendChild(tr)
     }
   }
@@ -261,14 +346,14 @@
       renderCaseRows(items, append)
 
       if (listState.items.length === 0) {
-        setStatus(els.listStatus, "No cases yet. Create one via the API, then refresh.", "empty")
+        setStatus(els.listStatus, "No cases yet.", "empty")
         if (!els.viewList.hidden) announce("No cases found")
       } else {
         setStatus(els.listStatus, listState.items.length + " case(s) loaded", null)
         if (!els.viewList.hidden) announce(append ? "Loaded more cases" : "Cases loaded")
       }
     } catch (err) {
-      if (err.name === "AbortError") return
+      if (err.name === "AbortError" || err.status === 401) return
       if (generation !== listState.generation) return
       setStatus(els.listStatus, err.message || "Failed to load cases", "error")
       if (!els.viewList.hidden) announce("Error loading cases")
@@ -306,27 +391,21 @@
     for (const e of events) {
       const li = document.createElement("li")
       li.className = "timeline-item"
-
       const head = document.createElement("div")
       head.className = "event-head"
-
       const from = e.from_state || "∅"
       head.appendChild(text("span", from + " → " + e.to_state, "event-states"))
       head.appendChild(text("span", e.actor || "—", "event-actor"))
       head.appendChild(text("time", formatTime(e.created_at), "event-time"))
-
       li.appendChild(head)
-
       if (e.reason) {
         li.appendChild(text("p", e.reason, "event-reason"))
       }
-
       const details = document.createElement("details")
       details.className = "event-data"
       details.appendChild(text("summary", "Event data"))
       details.appendChild(text("pre", prettyJSON(e.data), "json-block"))
       li.appendChild(details)
-
       els.timeline.appendChild(li)
     }
   }
@@ -379,7 +458,7 @@
         }
       }
     } catch (err) {
-      if (err.name === "AbortError") return
+      if (err.name === "AbortError" || err.status === 401) return
       if (generation !== detailState.generation) return
       setStatus(els.detailStatus, err.message || "Failed to load history", "error")
       if (!els.viewDetail.hidden) announce("Error loading history")
@@ -419,7 +498,7 @@
       els.caseData.textContent = prettyJSON(c.data)
       await loadHistory(false, generation, controller.signal)
     } catch (err) {
-      if (err.name === "AbortError") return
+      if (err.name === "AbortError" || err.status === 401) return
       if (generation !== detailState.generation) return
       setStatus(els.detailStatus, err.message || "Failed to load case", "error")
       if (!els.viewDetail.hidden) announce("Error loading case")
@@ -450,8 +529,7 @@
     }
   }
 
-  async function openList(options) {
-    const moveFocus = !options || options.focus !== false
+  async function openList() {
     resetDetail()
     showList()
     if (listState.items.length === 0 && !listState.loading) {
@@ -460,10 +538,14 @@
     } else {
       updateListPager()
     }
-    if (moveFocus) focusListRestore()
+    focusListRestore()
   }
 
   async function route() {
+    if (!session) {
+      showLogin()
+      return
+    }
     const { view, caseId } = parseRoute()
     if (view === "detail") {
       if (detailState.caseId !== caseId || !detailState.caseObj) {
@@ -474,7 +556,7 @@
       }
       return
     }
-    await openList({ focus: true })
+    await openList()
   }
 
   els.skipLink.addEventListener("click", (event) => {
@@ -490,21 +572,76 @@
     loadMoreHistory()
   })
 
+  els.loginForm.addEventListener("submit", async (event) => {
+    event.preventDefault()
+    els.loginSubmit.disabled = true
+    setStatus(els.loginStatus, "Signing in…", null)
+    try {
+      const { res, body } = await apiJSON("/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: els.loginUsername.value,
+          password: els.loginPassword.value,
+        }),
+      })
+      if (!res.ok) {
+        setStatus(els.loginStatus, (body && body.error) || "Sign in failed", "error")
+        announce("Sign in failed")
+        return
+      }
+      session = { username: body.username, actor: body.actor }
+      els.loginPassword.value = ""
+      setStatus(els.loginStatus, "", null)
+      renderSession()
+      announce("Signed in")
+      if (!location.hash || location.hash === "#" || location.hash === "#/") {
+        history.replaceState(null, "", "#/")
+      }
+      await route()
+    } catch {
+      setStatus(els.loginStatus, "Sign in failed", "error")
+    } finally {
+      els.loginSubmit.disabled = false
+    }
+  })
+
+  els.logoutBtn.addEventListener("click", async () => {
+    try {
+      const { res, body } = await apiJSON("/auth/logout", { method: "POST" })
+      if (res.status !== 204) {
+        setStatus(els.loginStatus, (body && body.error) || "Sign out failed", "error")
+        announce("Sign out failed")
+        return
+      }
+    } catch {
+      setStatus(els.loginStatus, "Sign out failed", "error")
+      announce("Sign out failed")
+      return
+    }
+    session = null
+    wipeSensitiveUI()
+    showLogin()
+    renderSession()
+    setStatus(els.loginStatus, "", null)
+    announce("Signed out")
+    focusEl(els.loginTitle)
+  })
+
   window.addEventListener("hashchange", () => {
+    if (!session) {
+      showLogin()
+      return
+    }
     route()
   })
 
-  if (!location.hash || location.hash === "#") {
-    history.replaceState(null, "", "#/")
-  }
-
-  // Initial route: focus the active view heading after first paint.
-  route().then(() => {
-    const { view } = parseRoute()
-    if (view === "detail") {
-      focusEl(els.detailTitle)
-    } else {
-      focusEl(els.listTitle)
+  ;(async function boot() {
+    if (!location.hash || location.hash === "#") {
+      history.replaceState(null, "", "#/")
     }
-  })
+    const ok = await requireSessionOrLogin()
+    if (!ok) return
+    await route()
+  })()
 })()

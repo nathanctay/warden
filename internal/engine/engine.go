@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/nathanctay/warden/internal/actor"
 	"github.com/nathanctay/warden/internal/store"
 )
 
@@ -168,8 +169,8 @@ func compileWorkflow(def Definition, guards map[string]GuardFunc) (*workflow, er
 }
 
 const (
-	maxActorLen     = 128
-	maxRoleLen      = 64
+	maxActorLen     = actor.MaxActorLen
+	maxRoleLen      = actor.MaxRoleLen
 	maxReasonLen    = 1024
 	maxDataBytes    = 64 << 10 // 64 KiB
 	maxWorkflowLen  = 128

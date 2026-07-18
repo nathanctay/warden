@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/nathanctay/warden/internal/auth"
 	"github.com/nathanctay/warden/internal/engine"
 	"github.com/nathanctay/warden/internal/store"
 )
@@ -52,13 +53,18 @@ func (s *Server) routes() {
 }
 
 func (s *Server) handleCreateCase(w http.ResponseWriter, r *http.Request) {
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	var req createCaseRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.Workflow == "" || req.Actor == "" {
-		s.writeError(w, http.StatusBadRequest, "workflow and actor are required")
+	if req.Workflow == "" {
+		s.writeError(w, http.StatusBadRequest, "workflow is required")
 		return
 	}
 
@@ -75,7 +81,7 @@ func (s *Server) handleCreateCase(w http.ResponseWriter, r *http.Request) {
 	c, err := s.engine.CreateCase(r.Context(), engine.CreateCaseInput{
 		Workflow:        req.Workflow,
 		WorkflowVersion: version,
-		Actor:           req.Actor,
+		Actor:           principal.Actor,
 		Data:            req.Data,
 	})
 	if err != nil {
@@ -86,6 +92,10 @@ func (s *Server) handleCreateCase(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListCases(w http.ResponseWriter, r *http.Request) {
+	if _, ok := auth.PrincipalFromContext(r.Context()); !ok {
+		s.writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	limit, err := parseLimit(r.URL.Query().Get("limit"), defaultListLimit, maxListLimit)
 	if err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
@@ -121,6 +131,10 @@ func (s *Server) handleListCases(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetCase(w http.ResponseWriter, r *http.Request) {
+	if _, ok := auth.PrincipalFromContext(r.Context()); !ok {
+		s.writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	c, err := s.store.GetCase(r.Context(), r.PathValue("id"))
 	if err != nil {
 		s.writeErr(w, err)
@@ -130,20 +144,25 @@ func (s *Server) handleGetCase(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTransition(w http.ResponseWriter, r *http.Request) {
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	var req transitionRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.To == "" || req.Actor == "" || req.ExpectedVersion < 1 {
-		s.writeError(w, http.StatusBadRequest, "to, actor, and expected_version are required")
+	if req.To == "" || req.ExpectedVersion < 1 {
+		s.writeError(w, http.StatusBadRequest, "to and expected_version are required")
 		return
 	}
 
 	c, err := s.engine.Transition(r.Context(), engine.TransitionInput{
 		CaseID:          r.PathValue("id"),
 		To:              req.To,
-		Actor:           req.Actor,
+		Actor:           principal.Actor,
 		Reason:          req.Reason,
 		Data:            req.Data,
 		ExpectedVersion: req.ExpectedVersion,
@@ -156,6 +175,10 @@ func (s *Server) handleTransition(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
+	if _, ok := auth.PrincipalFromContext(r.Context()); !ok {
+		s.writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	limit, err := parseLimit(r.URL.Query().Get("limit"), defaultHistoryLimit, maxHistoryLimit)
 	if err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
@@ -270,6 +293,7 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, v any) {
 		status = http.StatusInternalServerError
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_, _ = w.Write(b)
 	_, _ = w.Write([]byte("\n"))

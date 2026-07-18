@@ -14,12 +14,34 @@
       <p class="brand-mark">Warden</p>
       <p class="brand-sub">Case viewer</p>
     </div>
-    <p class="trust-note">Read-only view. API mutations remain trust-the-caller.</p>
+    <div class="session-box">
+      <p id="session-line" class="session-line">Checking session…</p>
+      <button type="button" id="logout-btn" class="btn btn-quiet" hidden>Log out</button>
+    </div>
   </header>
 
   <div id="announce" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
   <main id="main" class="shell" tabindex="-1">
+    <section id="view-login" class="view" hidden>
+      <header class="view-header">
+        <h1 id="login-title" tabindex="-1">Sign in</h1>
+        <p class="lede">Session required to view cases. Create users with <span class="mono">warden user add</span>.</p>
+      </header>
+      <form id="login-form" class="login-form" novalidate>
+        <label class="field">
+          <span>Username</span>
+          <input id="login-username" name="username" autocomplete="username" required maxlength="64">
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
+        </label>
+        <p id="login-status" class="status-line" role="status"></p>
+        <button type="submit" id="login-submit" class="btn">Sign in</button>
+      </form>
+    </section>
+
     <section id="view-list" class="view" hidden>
       <header class="view-header">
         <h1 id="list-title" tabindex="-1">Cases</h1>

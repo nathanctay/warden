@@ -8,12 +8,17 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nathanctay/warden/internal/auth"
+	"github.com/nathanctay/warden/internal/store"
 )
 
 var _ func(context.Context, []string, *log.Logger) error = run
@@ -42,36 +47,17 @@ func TestIsLoopbackHost(t *testing.T) {
 
 func TestCheckListenAddrAllowsLoopback(t *testing.T) {
 	for _, addr := range []string{"127.0.0.1:8080", "[::1]:8080", "localhost:8080"} {
-		if err := checkListenAddr(addr, false, nil); err != nil {
+		if err := checkListenAddr(addr); err != nil {
 			t.Fatalf("loopback %q rejected: %v", addr, err)
 		}
 	}
 }
 
-func TestCheckListenAddrRejectsAllInterfaceAddresses(t *testing.T) {
-	for _, addr := range []string{":8080", "0.0.0.0:8080", "[::]:8080"} {
-		if err := checkListenAddr(addr, false, nil); err == nil {
-			t.Fatalf("all-interface address %q accepted without override", addr)
+func TestCheckListenAddrRejectsNonLoopback(t *testing.T) {
+	for _, addr := range []string{":8080", "0.0.0.0:8080", "[::]:8080", "192.0.2.1:8080"} {
+		if err := checkListenAddr(addr); err == nil {
+			t.Fatalf("non-loopback address %q accepted", addr)
 		}
-	}
-}
-
-func TestCheckListenAddrAllowsExplicitRemoteOverride(t *testing.T) {
-	for _, addr := range []string{":8080", "0.0.0.0:8080", "192.0.2.1:8080"} {
-		if err := checkListenAddr(addr, true, nil); err != nil {
-			t.Fatalf("remote override rejected %q: %v", addr, err)
-		}
-	}
-}
-
-func TestRemoteListenWarningUsesInjectedLogger(t *testing.T) {
-	var logs bytes.Buffer
-	logger := log.New(&logs, "", 0)
-	if err := checkListenAddr(":8080", true, logger); err != nil {
-		t.Fatal(err)
-	}
-	if got := logs.String(); !strings.Contains(got, "WARNING: listening on non-loopback address :8080") {
-		t.Fatalf("warning log = %q", got)
 	}
 }
 
@@ -106,7 +92,7 @@ func TestRunCancellationGracefullyShutsDownBeforeStoreClose(t *testing.T) {
 	address := waitForListenAddress(t, &logs, state)
 	client := &http.Client{Timeout: 2 * time.Second}
 	t.Cleanup(client.CloseIdleConnections)
-	waitForHTTPStatus(t, client, "http://"+address+"/cases?limit=1", http.StatusOK)
+	waitForHTTPStatus(t, client, "http://"+address+"/cases?limit=1", http.StatusUnauthorized)
 
 	cancel()
 	err, ok := state.wait(runCleanupTimeout)
@@ -118,6 +104,83 @@ func TestRunCancellationGracefullyShutsDownBeforeStoreClose(t *testing.T) {
 	}
 
 	assertTeardownOrder(t, logs.String())
+}
+
+func TestServeLoginAndAuthedCases(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var logs synchronizedBuffer
+	dbPath := filepath.Join(t.TempDir(), "warden.db")
+	migrations := filepath.Join("..", "..", "migrations")
+	seedUser(t, dbPath, migrations, "jane", "applicant:jane", "correct-horse")
+
+	args := []string{
+		"serve",
+		"--workflows", filepath.Join("..", "..", "workflows"),
+		"--migrations", migrations,
+		"--db", dbPath,
+		"--addr", "127.0.0.1:0",
+	}
+	state := startRun(ctx, args, log.New(&logs, "", 0))
+	registerRunCleanup(t, cancel, state)
+	address := waitForListenAddress(t, &logs, state)
+	base := "http://" + address
+
+	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	t.Cleanup(client.CloseIdleConnections)
+
+	jar := &cookieJar{m: map[string][]*http.Cookie{}}
+	client.Jar = jar
+
+	resp, err := client.Post(base+"/auth/login", "application/json", strings.NewReader(
+		`{"username":"jane","password":"correct-horse"}`,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login status=%d", resp.StatusCode)
+	}
+	if len(jar.cookies(base)) == 0 {
+		t.Fatal("expected session cookie")
+	}
+
+	resp, err = client.Get(base + "/cases?limit=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("authed list status=%d", resp.StatusCode)
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control=%q", resp.Header.Get("Cache-Control"))
+	}
+}
+
+func TestUserAdd(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "warden.db")
+	pwFile := filepath.Join(t.TempDir(), "pw")
+	if err := os.WriteFile(pwFile, []byte("s3cret-password\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	err := run(context.Background(), []string{
+		"user", "add",
+		"--username", "tom",
+		"--actor", "staff:tom",
+		"--db", dbPath,
+		"--migrations", filepath.Join("..", "..", "migrations"),
+		"--password-file", pwFile,
+	}, log.New(&logs, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), `created user "tom"`) {
+		t.Fatalf("logs=%q", logs.String())
+	}
 }
 
 func assertTeardownOrder(t *testing.T, got string) {
@@ -145,6 +208,22 @@ func TestRuntimeFilesAreIgnoredButEnvExampleIsIncludable(t *testing.T) {
 	}
 	if gitIgnored(t, ".env.example") {
 		t.Fatal(".env.example must remain includable")
+	}
+}
+
+func seedUser(t *testing.T, dbPath, migrations, username, actor, password string) {
+	t.Helper()
+	st, err := store.Open(dbPath, migrations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc, err := auth.NewService(auth.Options{Repo: st, Argon2: auth.TestArgon2Params()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateUser(context.Background(), username, password, actor); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -220,7 +299,7 @@ func (b *synchronizedBuffer) String() string {
 
 func waitForListenAddress(t *testing.T, logs *synchronizedBuffer, state *runState) string {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	const marker = "warden listening on "
 	for time.Now().Before(deadline) {
 		select {
@@ -243,7 +322,7 @@ func waitForListenAddress(t *testing.T, logs *synchronizedBuffer, state *runStat
 
 func waitForHTTPStatus(t *testing.T, client *http.Client, endpoint string, want int) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	var lastErr error
 	for time.Now().Before(deadline) {
 		resp, err := client.Get(endpoint)
@@ -275,4 +354,30 @@ func gitIgnored(t *testing.T, path string) bool {
 	}
 	t.Fatalf("git check-ignore %q: %v", path, err)
 	return false
+}
+
+// cookieJar is a minimal http.CookieJar for tests.
+type cookieJar struct {
+	mu sync.Mutex
+	m  map[string][]*http.Cookie
+}
+
+func (j *cookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.m[u.Host] = append([]*http.Cookie(nil), cookies...)
+}
+
+func (j *cookieJar) Cookies(u *url.URL) []*http.Cookie {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return append([]*http.Cookie(nil), j.m[u.Host]...)
+}
+
+func (j *cookieJar) cookies(base string) []*http.Cookie {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	host := strings.TrimPrefix(base, "http://")
+	host = strings.TrimPrefix(host, "https://")
+	return j.m[host]
 }

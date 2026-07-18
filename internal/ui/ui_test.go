@@ -27,8 +27,8 @@ func TestIndexHTML(t *testing.T) {
 		t.Fatalf("Cache-Control=%q, want no-cache", rec.Header().Get("Cache-Control"))
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "Case viewer") {
-		t.Fatalf("index missing brand text: %s", body)
+	if !strings.Contains(body, "Case viewer") || !strings.Contains(body, "Sign in") {
+		t.Fatalf("index missing brand/login text: %s", body)
 	}
 	if !strings.Contains(body, `/assets/app.css`) || !strings.Contains(body, `/assets/app.js`) {
 		t.Fatalf("index missing asset links: %s", body)

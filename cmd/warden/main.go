@@ -16,10 +16,10 @@ import (
 	"time"
 
 	"github.com/nathanctay/warden/internal/api"
+	"github.com/nathanctay/warden/internal/auth"
 	"github.com/nathanctay/warden/internal/engine"
 	"github.com/nathanctay/warden/internal/scheduler"
 	"github.com/nathanctay/warden/internal/store"
-	"github.com/nathanctay/warden/internal/ui"
 )
 
 func main() {
@@ -39,18 +39,39 @@ func run(ctx context.Context, args []string, logger *log.Logger) error {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
-	flags := flag.NewFlagSet("warden", flag.ContinueOnError)
+	if len(args) > 0 {
+		switch args[0] {
+		case "user":
+			return runUser(ctx, args[1:], logger)
+		case "serve":
+			args = args[1:]
+		case "help", "-h", "--help":
+			fmt.Fprintln(logger.Writer(), `usage:
+  warden serve [flags]
+  warden user add --username NAME --actor role:id [--db PATH] [--password-file PATH]
+  warden [flags]   (same as serve)`)
+			return nil
+		default:
+			if !strings.HasPrefix(args[0], "-") {
+				return fmt.Errorf("unknown command %q (want serve or user)", args[0])
+			}
+		}
+	}
+	return runServe(ctx, args, logger)
+}
+
+func runServe(ctx context.Context, args []string, logger *log.Logger) error {
+	flags := flag.NewFlagSet("warden serve", flag.ContinueOnError)
 	flags.SetOutput(logger.Writer())
 	workflows := flags.String("workflows", "workflows", "directory of workflow YAML definitions")
 	dbPath := flags.String("db", "warden.db", "SQLite database path")
 	migrations := flags.String("migrations", "migrations", "SQL migrations directory")
-	addr := flags.String("addr", "127.0.0.1:8080", "HTTP listen address")
-	allowRemote := flags.Bool("allow-insecure-remote", false, "allow non-loopback listen addresses (trust-the-caller API)")
+	addr := flags.String("addr", "127.0.0.1:8080", "HTTP listen address (loopback only)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 
-	if err := checkListenAddr(*addr, *allowRemote, logger); err != nil {
+	if err := checkListenAddr(*addr); err != nil {
 		return err
 	}
 
@@ -62,6 +83,15 @@ func run(ctx context.Context, args []string, logger *log.Logger) error {
 		err := st.Close()
 		logger.Printf("warden: store close result: %v", err)
 	}()
+
+	authSvc, err := auth.NewService(auth.Options{
+		Repo:   st,
+		Argon2: auth.DefaultArgon2Params(),
+		Logger: logger,
+	})
+	if err != nil {
+		return fmt.Errorf("new auth: %w", err)
+	}
 
 	defs, err := engine.LoadDir(*workflows)
 	if err != nil {
@@ -95,8 +125,9 @@ func run(ctx context.Context, args []string, logger *log.Logger) error {
 		logger.Printf("warden: scheduler stop result: %v", err)
 	}()
 
+	apiHandler := api.NewServer(eng, st, logger).Handler()
 	httpSrv := &http.Server{
-		Handler:           ui.Mount(api.NewServer(eng, st, logger).Handler()),
+		Handler:           composeHandler(authSvc, apiHandler),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -134,7 +165,7 @@ func run(ctx context.Context, args []string, logger *log.Logger) error {
 	}
 }
 
-func checkListenAddr(addr string, allowRemote bool, logger *log.Logger) error {
+func checkListenAddr(addr string) error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return fmt.Errorf("addr: %w", err)
@@ -142,13 +173,7 @@ func checkListenAddr(addr string, allowRemote bool, logger *log.Logger) error {
 	if isLoopbackHost(host) {
 		return nil
 	}
-	if allowRemote {
-		if logger != nil {
-			logger.Printf("warden: WARNING: listening on non-loopback address %s with trust-the-caller auth", addr)
-		}
-		return nil
-	}
-	return fmt.Errorf("refusing non-loopback listen address %q (use --allow-insecure-remote to override)", addr)
+	return fmt.Errorf("refusing non-loopback listen address %q (auth v1 is loopback-only HTTP)", addr)
 }
 
 func isLoopbackHost(host string) bool {

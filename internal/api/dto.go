@@ -10,13 +10,11 @@ import (
 type createCaseRequest struct {
 	Workflow        string          `json:"workflow"`
 	WorkflowVersion int             `json:"workflow_version"`
-	Actor           string          `json:"actor"`
 	Data            json.RawMessage `json:"data"`
 }
 
 type transitionRequest struct {
 	To              string          `json:"to"`
-	Actor           string          `json:"actor"`
 	Reason          string          `json:"reason"`
 	Data            json.RawMessage `json:"data"`
 	ExpectedVersion int             `json:"expected_version"`

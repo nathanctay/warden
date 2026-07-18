@@ -149,31 +149,44 @@ One Go module at the repo root; packages live under `internal/`:
 ```bash
 git clone https://github.com/nathanctay/warden.git
 cd warden
-go run ./cmd/warden --workflows workflows --db warden.db
+
+# create users (interactive password, or --password-file for scripts)
+go run ./cmd/warden user add --username jane --actor applicant:jane --db warden.db
+go run ./cmd/warden user add --username tom --actor staff:tom --db warden.db
+
+go run ./cmd/warden serve --workflows workflows --db warden.db
 ```
 
-Defaults to `127.0.0.1:8080` (loopback only). Open `http://127.0.0.1:8080/`
-for the read-only case viewer (list, detail, transition history). Actor
-identity is a trust-the-caller string for now (e.g. `staff:tom`). Omit
-`workflow_version` to use the highest loaded version for that name. Role
-checks enforce workflow rules, but asserted roles are not an authentication
-or security boundary. The viewer does not add API security.
+Defaults to `127.0.0.1:8080` (**loopback only** — non-loopback binds are refused).
+Open `http://127.0.0.1:8080/` for the case viewer (sign-in required). Sessions are
+opaque cookies; mutating and read case APIs require a session. The actor recorded
+on events comes from the signed-in user (`role:id`), not from the request body.
+Omit `workflow_version` to use the highest loaded version for that name. Workflow
+`requires_role` checks still apply (wrong role → 403).
 
 ```bash
-# create a case
-curl -s -X POST 127.0.0.1:8080/cases \
+# login (stores cookie in jar)
+curl -s -c jar -b jar -X POST 127.0.0.1:8080/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"workflow":"building_permit","actor":"applicant:jane","data":{"applicant":"jane@example.com"}}'
+  -d '{"username":"jane","password":"<your password>"}'
 
-# transition (expected_version is required)
-curl -s -X POST 127.0.0.1:8080/cases/<id>/transition \
+# create a case (actor is the session user)
+curl -s -c jar -b jar -X POST 127.0.0.1:8080/cases \
   -H 'Content-Type: application/json' \
-  -d '{"to":"under_review","actor":"staff:tom","expected_version":1}'
+  -d '{"workflow":"building_permit","data":{"applicant":"jane@example.com"}}'
 
-# get case / history / list (cursor pagination via next_cursor)
-curl -s 127.0.0.1:8080/cases/<id>
-curl -s '127.0.0.1:8080/cases/<id>/history?limit=50'
-curl -s '127.0.0.1:8080/cases?state=under_review&limit=50'
+# transition as tom (expected_version is required)
+curl -s -c jar -b jar -X POST 127.0.0.1:8080/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"tom","password":"<your password>"}'
+curl -s -c jar -b jar -X POST 127.0.0.1:8080/cases/<id>/transition \
+  -H 'Content-Type: application/json' \
+  -d '{"to":"under_review","expected_version":1}'
+
+# get case / history / list
+curl -s -c jar -b jar 127.0.0.1:8080/cases/<id>
+curl -s -c jar -b jar '127.0.0.1:8080/cases/<id>/history?limit=50'
+curl -s -c jar -b jar '127.0.0.1:8080/cases?state=under_review&limit=50'
 ```
 
 ## Testing philosophy
@@ -201,11 +214,12 @@ system where "the audit log is wrong" is not an acceptable failure mode.
 - [x] SLA scheduler with heap-based dispatch and escalation actions
 - [ ] Second example workflow (business license) to prove genericity
 - [ ] PostgreSQL store driver (same `EventStore` interface as SQLite)
-- [ ] Role/permission model beyond a single `requires_role` string
 - [x] Case viewer UI (read-only list, detail, transition history)
+- [x] Session authentication (loopback HTTP, Argon2id, auth-gated `/cases*`)
 - [ ] Tamper-evident event log (hash-chained events)
 - [ ] General `on_enter` actions / durable outbox
 - [ ] Field-level / role-gated object patching in a new workflow version
+- [ ] Richer role/permission model beyond a single `requires_role` string
 
 ## License
 
