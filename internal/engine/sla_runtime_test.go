@@ -59,13 +59,13 @@ func TestSLABreachScenario(t *testing.T) {
 	}
 
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	reviewed, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "under_review", Actor: "staff:tom", ExpectedVersion: 1,
+		CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -123,13 +123,13 @@ func TestStaleVersionFenceOnReentry(t *testing.T) {
 	}
 
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	v1, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "under_review", Actor: "staff:tom", ExpectedVersion: 1,
+		CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -137,13 +137,13 @@ func TestStaleVersionFenceOnReentry(t *testing.T) {
 	staleVersion := v1.Version
 
 	v2, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "needs_correction", Actor: "staff:tom", ExpectedVersion: 2,
+		CaseID: created.ID, To: "needs_correction", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 2,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	current, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "under_review", Actor: "applicant:jane", ExpectedVersion: v2.Version,
+		CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}}, ExpectedVersion: v2.Version,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -168,13 +168,13 @@ func TestBreachTargetMustMatchPinnedSLA(t *testing.T) {
 	eng := newTestEngineWithStore(t, st, fixedIDs("sla3"))
 
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	reviewed, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "under_review", Actor: "staff:tom", ExpectedVersion: 1,
+		CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -264,13 +264,13 @@ func TestSchedulerGenerationKeepsCurrentTimer(t *testing.T) {
 	}
 
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	v1, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "under_review", Actor: "staff:tom", ExpectedVersion: 1,
+		CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -291,7 +291,7 @@ func TestSchedulerGenerationKeepsCurrentTimer(t *testing.T) {
 	}
 
 	_, err = eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "needs_correction", Actor: "staff:tom", ExpectedVersion: v1.Version,
+		CaseID: created.ID, To: "needs_correction", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: v1.Version,
 	})
 	if err != nil {
 		t.Fatal(err)

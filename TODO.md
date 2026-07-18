@@ -8,7 +8,11 @@ Deferred work — not blocking the completed MVP / SLA slice.
 - [ ] PostgreSQL store driver (same `EventStore` interface as SQLite)
   - [ ] `postgres.go` implementing `EventStore`
   - [ ] Dialect-specific migrations or a migrator that supports both drivers
-- [ ] Role/permission model beyond a single `requires_role` string
+- [x] Richer roles (multi-role principals; see AGENTCONTEXT)
+  - [x] `user_roles` table + subject; migrate with collision fail; preserve sessions
+  - [x] Engine `authorize` + audit actor (`R:subject` / `user:subject`); GuardContext
+  - [x] Auth principal reload roles; `user add --subject --roles`; no `--actor` alias
+  - [ ] Defer: `requires_any_role` in YAML
 - [x] Case viewer UI (read-only v1): list, detail, history timeline — see AGENTCONTEXT
   - [ ] Later: demo create/transition behind `--enable-demo-actions` (UI-only; not API security)
 - [ ] Tamper-evident event log (hash-chained events)

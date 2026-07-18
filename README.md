@@ -151,18 +151,18 @@ git clone https://github.com/nathanctay/warden.git
 cd warden
 
 # create users (interactive password, or --password-file for scripts)
-go run ./cmd/warden user add --username jane --actor applicant:jane --db warden.db
-go run ./cmd/warden user add --username tom --actor staff:tom --db warden.db
+go run ./cmd/warden user add --username jane --subject jane --roles applicant --db warden.db
+go run ./cmd/warden user add --username tom --subject tom --roles staff --db warden.db
 
 go run ./cmd/warden serve --workflows workflows --db warden.db
 ```
 
 Defaults to `127.0.0.1:8080` (**loopback only** — non-loopback binds are refused).
 Open `http://127.0.0.1:8080/` for the case viewer (sign-in required). Sessions are
-opaque cookies; mutating and read case APIs require a session. The actor recorded
-on events comes from the signed-in user (`role:id`), not from the request body.
-Omit `workflow_version` to use the highest loaded version for that name. Workflow
-`requires_role` checks still apply (wrong role → 403).
+opaque cookies; mutating and read case APIs require a session. Event actors are derived
+from the session principal: role-gated transitions record `role:subject`; unrestricted
+actions record `user:subject`. Omit `workflow_version` to use the highest loaded version
+for that name. Workflow `requires_role` checks still apply (wrong role → 403).
 
 ```bash
 # login (stores cookie in jar)
@@ -170,7 +170,7 @@ curl -s -c jar -b jar -X POST 127.0.0.1:8080/auth/login \
   -H 'Content-Type: application/json' \
   -d '{"username":"jane","password":"<your password>"}'
 
-# create a case (actor is the session user)
+# create a case (audit actor is user:<subject> when create is unrestricted)
 curl -s -c jar -b jar -X POST 127.0.0.1:8080/cases \
   -H 'Content-Type: application/json' \
   -d '{"workflow":"building_permit","data":{"applicant":"jane@example.com"}}'
@@ -219,7 +219,8 @@ system where "the audit log is wrong" is not an acceptable failure mode.
 - [ ] Tamper-evident event log (hash-chained events)
 - [ ] General `on_enter` actions / durable outbox
 - [ ] Field-level / role-gated object patching in a new workflow version
-- [ ] Richer role/permission model beyond a single `requires_role` string
+- [x] Multi-role principals (`subject` + roles; singular YAML `requires_role` still)
+- [ ] `requires_any_role` in workflow YAML
 
 ## License
 

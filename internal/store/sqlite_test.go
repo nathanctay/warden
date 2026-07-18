@@ -873,7 +873,7 @@ func TestFreshMigrationsRecordChecksums(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read migration %q: %v", entry.Name(), err)
 		}
-		want := fmt.Sprintf("%x", sha256.Sum256(body))
+		want := store.ChecksumMigration(entry.Name(), body)
 		if name != entry.Name() || checksum != want || checksum != strings.ToLower(checksum) {
 			t.Fatalf("migration row = (%q, %q), want (%q, %q lowercase)", name, checksum, entry.Name(), want)
 		}

@@ -219,5 +219,12 @@ func validateOptionalRole(role string) error {
 	if role == "" {
 		return nil
 	}
-	return validateRoleName(role)
+	if err := validateRoleName(role); err != nil {
+		return err
+	}
+	// "user" is the unrestricted audit namespace, not an assignable workflow role.
+	if role == "user" {
+		return fmt.Errorf("role %q is reserved for audit identity: %w", role, ErrInvalid)
+	}
+	return nil
 }

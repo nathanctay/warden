@@ -12,6 +12,8 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+
+	"github.com/nathanctay/warden/internal/actor"
 )
 
 // Options configures the auth service.
@@ -73,8 +75,8 @@ func NewService(opts Options) (*Service, error) {
 	}, nil
 }
 
-// CreateUser hashes the password and persists a new user.
-func (s *Service) CreateUser(ctx context.Context, username, password, actor string) (User, error) {
+// CreateUser hashes the password and persists a new user with subject + roles.
+func (s *Service) CreateUser(ctx context.Context, username, password, subject string, roles []string) (User, error) {
 	username, err := normalizeUsername(username)
 	if err != nil {
 		return User{}, err
@@ -82,8 +84,15 @@ func (s *Service) CreateUser(ctx context.Context, username, password, actor stri
 	if len(password) < MinPasswordLen || len(password) > MaxPasswordLen {
 		return User{}, fmt.Errorf("%w: password length", ErrInvalid)
 	}
-	parsed, err := parseHTTPActor(actor)
+	subject, err = actor.CanonicalSubject(subject)
 	if err != nil {
+		return User{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	roles, err = canonicalizeRoles(roles)
+	if err != nil {
+		return User{}, err
+	}
+	if err := validateAuditActors(subject, roles); err != nil {
 		return User{}, err
 	}
 
@@ -94,8 +103,9 @@ func (s *Service) CreateUser(ctx context.Context, username, password, actor stri
 	user := User{
 		ID:           uuid.NewString(),
 		Username:     username,
+		Subject:      subject,
 		PasswordHash: hash,
-		Actor:        parsed.Raw,
+		Roles:        roles,
 		CreatedAt:    s.now().UTC(),
 	}
 	if err := s.repo.CreateUser(ctx, user); err != nil {
@@ -166,6 +176,13 @@ func (s *Service) Login(ctx context.Context, username, password, remoteAddr stri
 		return LoginResult{}, err
 	}
 
+	principal, err := principalFromUser(user)
+	if err != nil {
+		release()
+		s.logger.Printf("auth: principal for user %s: %v", user.ID, err)
+		return LoginResult{}, err
+	}
+
 	raw, tokenHash, err := newSessionToken()
 	if err != nil {
 		release()
@@ -186,13 +203,14 @@ func (s *Service) Login(ctx context.Context, username, password, remoteAddr stri
 	if _, err := s.repo.DeleteExpiredSessions(ctx, now); err != nil {
 		s.logger.Printf("auth: cleanup sessions: %v", err)
 	}
+
 	s.throttle.success(usernameNorm, addr)
 	released = true
 
 	return LoginResult{
 		Token:     raw,
 		ExpiresAt: expires,
-		Principal: Principal{UserID: user.ID, Username: user.Username, Actor: user.Actor},
+		Principal: principal,
 	}, nil
 }
 
@@ -236,7 +254,12 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (Principal,
 		s.logger.Printf("auth: get session user: %v", err)
 		return Principal{}, err
 	}
-	return Principal{UserID: user.ID, Username: user.Username, Actor: user.Actor}, nil
+	principal, err := principalFromUser(user)
+	if err != nil {
+		s.logger.Printf("auth: principal for user %s: %v", user.ID, err)
+		return Principal{}, err
+	}
+	return principal, nil
 }
 
 func normalizeUsername(username string) (string, error) {

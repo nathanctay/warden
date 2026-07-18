@@ -2,6 +2,7 @@ package auth_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -15,12 +16,14 @@ import (
 	"github.com/nathanctay/warden/internal/actor"
 	"github.com/nathanctay/warden/internal/auth"
 	"github.com/nathanctay/warden/internal/store"
+
+	_ "modernc.org/sqlite"
 )
 
 func TestLoginLogoutSessionLifecycle(t *testing.T) {
 	svc := newTestService(t)
 	ctx := context.Background()
-	if _, err := svc.CreateUser(ctx, "Jane", "password-ok", "applicant:jane"); err != nil {
+	if _, err := svc.CreateUser(ctx, "Jane", "password-ok", "jane", []string{"applicant"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -37,8 +40,11 @@ func TestLoginLogoutSessionLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if login.Principal.Actor != "applicant:jane" {
-		t.Fatalf("actor=%q", login.Principal.Actor)
+	if login.Principal.Subject != "jane" {
+		t.Fatalf("subject=%q", login.Principal.Subject)
+	}
+	if len(login.Principal.Roles) != 1 || login.Principal.Roles[0] != "applicant" {
+		t.Fatalf("roles=%v", login.Principal.Roles)
 	}
 	p, err := svc.Authenticate(ctx, login.Token)
 	if err != nil || p.Username != "jane" {
@@ -65,7 +71,7 @@ func TestSessionExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if _, err := svc.CreateUser(ctx, "tom", "password-ok", "staff:tom"); err != nil {
+	if _, err := svc.CreateUser(ctx, "tom", "password-ok", "tom", []string{"staff"}); err != nil {
 		t.Fatal(err)
 	}
 	login, err := svc.Login(ctx, "tom", "password-ok", "127.0.0.1:9")
@@ -110,7 +116,7 @@ func TestLoginThrottleAdmissionBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if _, err := svc.CreateUser(ctx, "busy", "password-ok", "staff:busy"); err != nil {
+	if _, err := svc.CreateUser(ctx, "busy", "password-ok", "busy", []string{"staff"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -142,52 +148,159 @@ func TestLoginThrottleAdmissionBounds(t *testing.T) {
 func TestDuplicateUsername(t *testing.T) {
 	svc := newTestService(t)
 	ctx := context.Background()
-	if _, err := svc.CreateUser(ctx, "sam", "password-ok", "applicant:sam"); err != nil {
+	if _, err := svc.CreateUser(ctx, "sam", "password-ok", "sam", []string{"applicant"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.CreateUser(ctx, "SAM", "password-ok", "applicant:sam2"); !errors.Is(err, auth.ErrAlreadyExists) {
+	if _, err := svc.CreateUser(ctx, "SAM", "password-ok", "sam2", []string{"applicant"}); !errors.Is(err, auth.ErrAlreadyExists) {
 		t.Fatalf("got %v, want ErrAlreadyExists", err)
 	}
 }
 
-func TestRejectSystemActor(t *testing.T) {
+func TestRejectReservedRoles(t *testing.T) {
 	svc := newTestService(t)
-	_, err := svc.CreateUser(context.Background(), "sched", "password-ok", "system:scheduler")
+	_, err := svc.CreateUser(context.Background(), "sched", "password-ok", "sched", []string{"system"})
 	if !errors.Is(err, auth.ErrInvalid) {
-		t.Fatalf("got %v, want ErrInvalid", err)
+		t.Fatalf("system: got %v, want ErrInvalid", err)
+	}
+	_, err = svc.CreateUser(context.Background(), "ident", "password-ok", "ident", []string{"user"})
+	if !errors.Is(err, auth.ErrInvalid) {
+		t.Fatalf("user: got %v, want ErrInvalid", err)
 	}
 }
 
-func TestCanonicalActorUniqueness(t *testing.T) {
+func TestSubjectUniquenessAndCanonicalization(t *testing.T) {
 	svc := newTestService(t)
 	ctx := context.Background()
-	u, err := svc.CreateUser(ctx, "alice", "password-ok", "staff : tom")
+	u, err := svc.CreateUser(ctx, "alice", "password-ok", " Tom ", []string{"staff", "applicant", "staff"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u.Actor != "staff:tom" {
-		t.Fatalf("stored actor=%q, want canonical staff:tom", u.Actor)
+	if u.Subject != "tom" {
+		t.Fatalf("stored subject=%q, want tom", u.Subject)
 	}
-	_, err = svc.CreateUser(ctx, "bob", "password-ok", "staff:tom")
+	if len(u.Roles) != 2 || u.Roles[0] != "applicant" || u.Roles[1] != "staff" {
+		t.Fatalf("roles=%v, want sorted deduped [applicant staff]", u.Roles)
+	}
+	_, err = svc.CreateUser(ctx, "bob", "password-ok", "tom", []string{"staff"})
 	if !errors.Is(err, auth.ErrAlreadyExists) {
-		t.Fatalf("whitespace variant should collide: got %v", err)
+		t.Fatalf("subject collision: got %v", err)
 	}
 }
 
-func TestRejectOversizedActor(t *testing.T) {
+func TestRejectOversizedSubject(t *testing.T) {
 	svc := newTestService(t)
-	raw := "staff:" + strings.Repeat("x", actor.MaxActorLen)
-	_, err := svc.CreateUser(context.Background(), "big", "password-ok", raw)
+	raw := strings.Repeat("x", actor.MaxSubjectLen+1)
+	_, err := svc.CreateUser(context.Background(), "big", "password-ok", raw, []string{"staff"})
 	if !errors.Is(err, auth.ErrInvalid) {
 		t.Fatalf("got %v, want ErrInvalid", err)
+	}
+}
+
+func TestRejectAuditActorTooLong(t *testing.T) {
+	svc := newTestService(t)
+	role := strings.Repeat("r", actor.MaxRoleLen)
+	subject := strings.Repeat("s", actor.MaxSubjectLen)
+	_, err := svc.CreateUser(context.Background(), "big", "password-ok", subject, []string{role})
+	if !errors.Is(err, auth.ErrInvalid) {
+		t.Fatalf("got %v, want ErrInvalid for 129-byte actor", err)
+	}
+}
+
+func TestCorruptPersistedRolesLoginIsOperational(t *testing.T) {
+	st, dbPath := openStorePath(t)
+	svc, err := auth.NewService(auth.Options{Repo: st, Argon2: auth.TestArgon2Params()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	user, err := svc.CreateUser(ctx, "pat", "password-ok", "pat", []string{"staff"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := openRawDB(t, dbPath)
+	if _, err := db.Exec(`UPDATE user_roles SET role = 'system' WHERE user_id = ?`, user.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	h := svc.Handler()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(
+		`{"username":"pat","password":"password-ok"}`,
+	))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:1"
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status=%d body=%s, want 500", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "invalid credentials") {
+		t.Fatal("must not map stored principal corruption to invalid credentials")
+	}
+}
+
+func TestSessionReloadsChangedRoles(t *testing.T) {
+	st, dbPath := openStorePath(t)
+	svc, err := auth.NewService(auth.Options{Repo: st, Argon2: auth.TestArgon2Params()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	user, err := svc.CreateUser(ctx, "pat", "password-ok", "pat", []string{"applicant"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	login, err := svc.Login(ctx, "pat", "password-ok", "127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(login.Principal.Roles) != 1 || login.Principal.Roles[0] != "applicant" {
+		t.Fatalf("roles=%v", login.Principal.Roles)
+	}
+	db := openRawDB(t, dbPath)
+	if _, err := db.Exec(`INSERT INTO user_roles (user_id, role) VALUES (?, 'staff')`, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	p, err := svc.Authenticate(ctx, login.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Roles) != 2 || p.Roles[0] != "applicant" || p.Roles[1] != "staff" {
+		t.Fatalf("reloaded roles=%v", p.Roles)
 	}
 }
 
 func TestRejectShortPassword(t *testing.T) {
 	svc := newTestService(t)
-	_, err := svc.CreateUser(context.Background(), "tiny", "short", "staff:tiny")
+	_, err := svc.CreateUser(context.Background(), "tiny", "short", "tiny", []string{"staff"})
 	if !errors.Is(err, auth.ErrInvalid) {
 		t.Fatalf("got %v, want ErrInvalid", err)
+	}
+}
+
+func TestMultiRoleMeResponse(t *testing.T) {
+	svc := newTestService(t)
+	ctx := context.Background()
+	if _, err := svc.CreateUser(ctx, "pat", "password-ok", "pat", []string{"staff", "applicant"}); err != nil {
+		t.Fatal(err)
+	}
+	login, err := svc.Login(ctx, "pat", "password-ok", "127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := svc.Handler()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+	req.AddCookie(&http.Cookie{Name: auth.CookieName, Value: login.Token})
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `"subject":"pat"`) || !strings.Contains(body, `"applicant"`) || !strings.Contains(body, `"staff"`) {
+		t.Fatalf("body=%s", body)
+	}
+	if strings.Contains(body, `"actor"`) {
+		t.Fatalf("legacy actor field still present: %s", body)
 	}
 }
 
@@ -203,7 +316,7 @@ func TestCookieMaxAgeUsesInjectedClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if _, err := svc.CreateUser(ctx, "clock", "password-ok", "staff:clock"); err != nil {
+	if _, err := svc.CreateUser(ctx, "clock", "password-ok", "clock", []string{"staff"}); err != nil {
 		t.Fatal(err)
 	}
 	h := svc.Handler()
@@ -338,12 +451,29 @@ func (f failingRepo) DeleteExpiredSessions(context.Context, time.Time) (int64, e
 
 func openStore(t *testing.T) *store.SQLiteStore {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "warden.db"), filepath.Join("..", "..", "migrations"))
+	st, _ := openStorePath(t)
+	return st
+}
+
+func openStorePath(t *testing.T) (*store.SQLiteStore, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "warden.db")
+	st, err := store.Open(path, filepath.Join("..", "..", "migrations"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	return st
+	return st, path
+}
+
+func openRawDB(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
 }
 
 func newTestService(t *testing.T) *auth.Service {

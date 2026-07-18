@@ -111,7 +111,7 @@ func TestServeLoginAndAuthedCases(t *testing.T) {
 	var logs synchronizedBuffer
 	dbPath := filepath.Join(t.TempDir(), "warden.db")
 	migrations := filepath.Join("..", "..", "migrations")
-	seedUser(t, dbPath, migrations, "jane", "applicant:jane", "correct-horse")
+	seedUser(t, dbPath, migrations, "jane", "jane", []string{"applicant"}, "correct-horse")
 
 	args := []string{
 		"serve",
@@ -170,7 +170,8 @@ func TestUserAdd(t *testing.T) {
 	err := run(context.Background(), []string{
 		"user", "add",
 		"--username", "tom",
-		"--actor", "staff:tom",
+		"--subject", "tom",
+		"--roles", "staff",
 		"--db", dbPath,
 		"--migrations", filepath.Join("..", "..", "migrations"),
 		"--password-file", pwFile,
@@ -211,7 +212,7 @@ func TestRuntimeFilesAreIgnoredButEnvExampleIsIncludable(t *testing.T) {
 	}
 }
 
-func seedUser(t *testing.T, dbPath, migrations, username, actor, password string) {
+func seedUser(t *testing.T, dbPath, migrations, username, subject string, roles []string, password string) {
 	t.Helper()
 	st, err := store.Open(dbPath, migrations)
 	if err != nil {
@@ -222,7 +223,7 @@ func seedUser(t *testing.T, dbPath, migrations, username, actor, password string
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.CreateUser(context.Background(), username, password, actor); err != nil {
+	if _, err := svc.CreateUser(context.Background(), username, password, subject, roles); err != nil {
 		t.Fatal(err)
 	}
 }

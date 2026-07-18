@@ -16,6 +16,8 @@ var (
 	ErrInvalid            = errors.New("auth: invalid")
 	ErrThrottled          = errors.New("auth: throttled")
 	ErrStoredHash         = errors.New("auth: stored password hash invalid")
+	// ErrStoredPrincipal is corrupt/invalid persisted subject or roles (operational; not 401).
+	ErrStoredPrincipal = errors.New("auth: stored principal invalid")
 )
 
 const (
@@ -25,15 +27,17 @@ const (
 	MinPasswordLen = 8
 	MaxPasswordLen = 1024
 	MaxActorLen    = actor.MaxActorLen
+	MaxRoles       = 16
 	TokenBytes     = 32
 )
 
-// User is a persisted authentication principal.
+// User is a persisted authentication principal with a role set.
 type User struct {
 	ID           string
 	Username     string
+	Subject      string
 	PasswordHash string
-	Actor        string
+	Roles        []string
 	CreatedAt    time.Time
 }
 
@@ -49,10 +53,11 @@ type Session struct {
 type Principal struct {
 	UserID   string
 	Username string
-	Actor    string
+	Subject  string
+	Roles    []string
 }
 
-// Repository persists users and sessions. Implemented by store.SQLiteStore.
+// Repository persists users, roles, and sessions. Implemented by store.SQLiteStore.
 type Repository interface {
 	CreateUser(ctx context.Context, user User) error
 	GetUserByUsername(ctx context.Context, username string) (User, error)

@@ -41,9 +41,9 @@ func (e *Engine) ApplySLABreach(ctx context.Context, caseID, state string, versi
 	_, err = e.Transition(ctx, TransitionInput{
 		CaseID:          caseID,
 		To:              target,
-		Actor:           SystemSchedulerActor,
 		Reason:          "sla_breach",
 		ExpectedVersion: version,
+		system:          true,
 	})
 	return err
 }

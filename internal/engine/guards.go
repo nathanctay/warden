@@ -9,12 +9,15 @@ import (
 	"github.com/nathanctay/warden/internal/store"
 )
 
+// GuardContext is the read-only view passed to transition guards.
 type GuardContext struct {
-	Current      store.Case
-	ProposedData json.RawMessage // informational only; guards must not treat this as trusted fact
-	Actor        Actor
-	To           string
-	Reason       string
+	Current        store.Case
+	ProposedData   json.RawMessage // informational only; guards must not treat this as trusted fact
+	Subject        string
+	Roles          []string
+	AuthorizedRole string // empty when the transition has no role requirement
+	To             string
+	Reason         string
 }
 
 type GuardFunc func(context.Context, GuardContext) (bool, error)

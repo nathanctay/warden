@@ -129,6 +129,12 @@ func TestDefinitionRejectsOversizedIdentifiers(t *testing.T) {
 				def.States[0].Transitions[0].RequiresRole = strings.Repeat("r", maxRoleLen+1)
 			},
 		},
+		{
+			name: "reserved user role",
+			mutate: func(def *Definition) {
+				def.States[0].Transitions[0].RequiresRole = "user"
+			},
+		},
 	}
 
 	for _, tt := range tests {

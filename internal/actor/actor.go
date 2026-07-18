@@ -9,12 +9,14 @@ import (
 )
 
 const (
-	MaxActorLen = 128
-	MaxRoleLen  = 64
+	MaxActorLen   = 128
+	MaxRoleLen    = 64
+	MaxSubjectLen = 64
 
 	// RoleSystem is reserved for in-process callers (e.g. scheduler).
-	// It must not be assigned to HTTP-provisioned users.
 	RoleSystem = "system"
+	// RoleUser is the identity prefix for unrestricted audit actors (user:<subject>).
+	RoleUser = "user"
 )
 
 var ErrInvalid = errors.New("actor: invalid")
@@ -47,6 +49,51 @@ func ValidateRole(role string) error {
 	return nil
 }
 
+// ValidateSubject enforces a stable identity token for multi-role users.
+func ValidateSubject(subject string) error {
+	subject = strings.TrimSpace(subject)
+	if subject == "" {
+		return fmt.Errorf("subject is empty: %w", ErrInvalid)
+	}
+	if len(subject) > MaxSubjectLen {
+		return fmt.Errorf("subject exceeds %d bytes: %w", MaxSubjectLen, ErrInvalid)
+	}
+	if strings.Contains(subject, ":") {
+		return fmt.Errorf("subject %q must not contain ':': %w", subject, ErrInvalid)
+	}
+	for _, r := range subject {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.' {
+			continue
+		}
+		return fmt.Errorf("subject %q has invalid character %q: %w", subject, r, ErrInvalid)
+	}
+	return nil
+}
+
+// CanonicalSubject trims and lowercases a subject after validation.
+func CanonicalSubject(subject string) (string, error) {
+	if err := ValidateSubject(subject); err != nil {
+		return "", err
+	}
+	return strings.ToLower(strings.TrimSpace(subject)), nil
+}
+
+// Format builds role:id and enforces MaxActorLen.
+func Format(role, id string) (string, error) {
+	if err := ValidateRole(role); err != nil {
+		return "", err
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", fmt.Errorf("id is empty: %w", ErrInvalid)
+	}
+	raw := role + ":" + id
+	if len(raw) > MaxActorLen {
+		return "", fmt.Errorf("actor exceeds %d bytes: %w", MaxActorLen, ErrInvalid)
+	}
+	return raw, nil
+}
+
 // Parse parses a role:id actor string.
 func Parse(raw string) (Actor, error) {
 	raw = strings.TrimSpace(raw)
@@ -76,5 +123,5 @@ func Parse(raw string) (Actor, error) {
 
 // ReservedHTTPRole reports whether role must not be provisioned for HTTP users.
 func ReservedHTTPRole(role string) bool {
-	return role == RoleSystem
+	return role == RoleSystem || role == RoleUser
 }

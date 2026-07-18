@@ -31,8 +31,13 @@ type loginRequest struct {
 }
 
 type meResponse struct {
-	Username string `json:"username"`
-	Actor    string `json:"actor"`
+	Username string   `json:"username"`
+	Subject  string   `json:"subject"`
+	Roles    []string `json:"roles"`
+}
+
+func meFromPrincipal(p Principal) meResponse {
+	return meResponse{Username: p.Username, Subject: p.Subject, Roles: p.Roles}
 }
 
 type errorBody struct {
@@ -95,7 +100,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setSessionCookie(w, result.Token, result.ExpiresAt)
-	writeJSON(w, http.StatusOK, meResponse{Username: result.Principal.Username, Actor: result.Principal.Actor})
+	writeJSON(w, http.StatusOK, meFromPrincipal(result.Principal))
 }
 
 func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -125,7 +130,7 @@ func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	writeJSON(w, http.StatusOK, meResponse{Username: p.Username, Actor: p.Actor})
+	writeJSON(w, http.StatusOK, meFromPrincipal(p))
 }
 
 func (s *Service) setSessionCookie(w http.ResponseWriter, token string, expires time.Time) {

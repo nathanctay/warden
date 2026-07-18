@@ -480,16 +480,23 @@ func newRawAPIHandler(t *testing.T) http.Handler {
 }
 
 // withTestPrincipal injects an auth principal from X-Test-Actor (default applicant:jane).
+// Header value is legacy role:id shorthand for tests.
 func withTestPrincipal(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		actor := r.Header.Get("X-Test-Actor")
-		if actor == "" {
-			actor = "applicant:jane"
+		raw := r.Header.Get("X-Test-Actor")
+		if raw == "" {
+			raw = "applicant:jane"
+		}
+		role, subject, ok := strings.Cut(raw, ":")
+		if !ok {
+			http.Error(w, "bad X-Test-Actor", http.StatusInternalServerError)
+			return
 		}
 		ctx := auth.ContextWithPrincipal(r.Context(), auth.Principal{
 			UserID:   "test-user",
 			Username: "test",
-			Actor:    actor,
+			Subject:  subject,
+			Roles:    []string{role},
 		})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})

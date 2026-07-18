@@ -45,7 +45,7 @@ func TestRebuildMultiPageOverdueAndUntimed(t *testing.T) {
 
 	// Untimed: remains in submitted (no SLA).
 	_, err = eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "short_sla", WorkflowVersion: 1, Actor: "applicant:a",
+		Workflow: "short_sla", WorkflowVersion: 1, Caller: engine.Caller{Subject: "a", Roles: []string{"applicant"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -54,13 +54,13 @@ func TestRebuildMultiPageOverdueAndUntimed(t *testing.T) {
 	// Three overdue timed cases (entered 2h ago, SLA 1h).
 	for i := 0; i < 3; i++ {
 		c, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-			Workflow: "short_sla", WorkflowVersion: 1, Actor: "applicant:a",
+			Workflow: "short_sla", WorkflowVersion: 1, Caller: engine.Caller{Subject: "a", Roles: []string{"applicant"}},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, err = eng.Transition(ctx, engine.TransitionInput{
-			CaseID: c.ID, To: "under_review", Actor: "staff:tom", ExpectedVersion: 1,
+			CaseID: c.ID, To: "under_review", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -178,13 +178,13 @@ func TestRebuildArmFailurePropagates(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "short_sla", WorkflowVersion: 1, Actor: "applicant:a",
+		Workflow: "short_sla", WorkflowVersion: 1, Caller: engine.Caller{Subject: "a", Roles: []string{"applicant"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = eng.Transition(ctx, engine.TransitionInput{
-		CaseID: c.ID, To: "under_review", Actor: "staff:tom", ExpectedVersion: 1,
+		CaseID: c.ID, To: "under_review", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 	})
 	if err != nil {
 		t.Fatal(err)

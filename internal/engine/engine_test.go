@@ -25,7 +25,7 @@ func TestBuildingPermitScenario(t *testing.T) {
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
 		Workflow:        "building_permit",
 		WorkflowVersion: 2,
-		Actor:           "applicant:jane",
+		Caller:          engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 		Data:            json.RawMessage(`{"applicant":"jane@example.com"}`),
 	})
 	if err != nil {
@@ -33,19 +33,19 @@ func TestBuildingPermitScenario(t *testing.T) {
 	}
 
 	if _, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "approved", Actor: "staff:tom", ExpectedVersion: 1,
+		CaseID: created.ID, To: "approved", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 	}); !errors.Is(err, engine.ErrIllegalTransition) {
 		t.Fatalf("skip ahead: %v", err)
 	}
 
 	if _, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "under_review", Actor: "applicant:jane", ExpectedVersion: 1,
+		CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}}, ExpectedVersion: 1,
 	}); !errors.Is(err, engine.ErrForbidden) {
 		t.Fatalf("wrong role: %v", err)
 	}
 
 	reviewing, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "under_review", Actor: "staff:tom", ExpectedVersion: 1,
+		CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 	})
 	if err != nil {
 		t.Fatalf("start review: %v", err)
@@ -55,19 +55,19 @@ func TestBuildingPermitScenario(t *testing.T) {
 	}
 
 	if _, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "approved", Actor: "applicant:jane", ExpectedVersion: 2,
+		CaseID: created.ID, To: "approved", Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}}, ExpectedVersion: 2,
 	}); !errors.Is(err, engine.ErrForbidden) {
 		t.Fatalf("applicant approve: %v", err)
 	}
 
 	if _, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "under_review", Actor: "staff:tom", ExpectedVersion: 1,
+		CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 	}); !errors.Is(err, engine.ErrConflict) {
 		t.Fatalf("stale expected_version: %v", err)
 	}
 
 	approved, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "approved", Actor: "staff:tom", ExpectedVersion: 2,
+		CaseID: created.ID, To: "approved", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 2,
 	})
 	if err != nil {
 		t.Fatalf("approve: %v", err)
@@ -93,13 +93,13 @@ func TestGuardExecutionError(t *testing.T) {
 		t.Fatal(err)
 	}
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "guarded", WorkflowVersion: 1, Actor: "applicant:jane",
+		Workflow: "guarded", WorkflowVersion: 1, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "b", Actor: "staff:tom", ExpectedVersion: 1,
+		CaseID: created.ID, To: "b", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 	})
 	if err == nil {
 		t.Fatal("want operational error")
@@ -122,23 +122,23 @@ func TestMalformedTransitionData(t *testing.T) {
 	ctx := context.Background()
 	eng := newTestEngine(t, fixedIDs("bad-json"))
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "under_review", Actor: "staff:tom", ExpectedVersion: 1,
+		CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "needs_correction", Actor: "staff:tom", ExpectedVersion: 2,
+		CaseID: created.ID, To: "needs_correction", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 2,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	_, err = eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "under_review", Actor: "applicant:jane", ExpectedVersion: 3,
+		CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}}, ExpectedVersion: 3,
 		Data: json.RawMessage(`[`),
 	})
 	if !errors.Is(err, engine.ErrInvalid) {
@@ -163,14 +163,14 @@ func TestUnavailableDefinition(t *testing.T) {
 
 	created, err := s.CreateCase(ctx, store.Case{
 		ID: "orphan", Workflow: "building_permit", WorkflowVersion: 99, State: "submitted",
-	}, store.Event{ToState: "submitted", Actor: "applicant:jane"})
+	}, store.Event{ToState: "submitted", Actor: "user:jane"})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	eng := newTestEngineWithStore(t, s, fixedIDs("unused"))
 	_, err = eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "under_review", Actor: "staff:tom", ExpectedVersion: 1,
+		CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 	})
 	if !errors.Is(err, engine.ErrUnavailableDefinition) {
 		t.Fatalf("got %v, want ErrUnavailableDefinition", err)
@@ -182,7 +182,7 @@ func TestConcurrentTransitionConflict(t *testing.T) {
 	eng := newTestEngine(t, fixedIDs("race-case"))
 
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +195,7 @@ func TestConcurrentTransitionConflict(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			_, err := eng.Transition(ctx, engine.TransitionInput{
-				CaseID: created.ID, To: "under_review", Actor: "staff:tom", ExpectedVersion: 1,
+				CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 			})
 			errs <- err
 		}()
@@ -225,14 +225,14 @@ func TestRejectedTransitionDoesNotAppend(t *testing.T) {
 	eng := newTestEngineWithStore(t, s, fixedIDs("hist-case"))
 
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	if _, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "approved", Actor: "staff:tom", ExpectedVersion: 1,
+		CaseID: created.ID, To: "approved", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: 1,
 	}); !errors.Is(err, engine.ErrIllegalTransition) {
 		t.Fatalf("got %v", err)
 	}
@@ -260,7 +260,7 @@ func TestActiveBuildingPermitVersionRejectsNewV1Case(t *testing.T) {
 	}
 
 	_, err = eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 1, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 1, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 	})
 	if !errors.Is(err, engine.ErrInvalid) {
 		t.Fatalf("CreateCase() error = %v, want ErrInvalid", err)
@@ -275,14 +275,14 @@ func TestStoreInsertedV1CaseUsesPinnedEdgesWithoutSLA(t *testing.T) {
 	st := openStore(t)
 	created, err := st.CreateCase(ctx, store.Case{
 		ID: "pinned-v1", Workflow: "building_permit", WorkflowVersion: 1, State: "submitted",
-	}, store.Event{ToState: "submitted", Actor: "applicant:jane"})
+	}, store.Event{ToState: "submitted", Actor: "user:jane"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	eng := newTestEngineWithStore(t, st, fixedIDs("unused"))
 
 	reviewed, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "under_review", Actor: "staff:tom", ExpectedVersion: created.Version,
+		CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: created.Version,
 	})
 	if err != nil {
 		t.Fatalf("v1 transition: %v", err)
@@ -296,13 +296,13 @@ func TestStoreInsertedV1CaseUsesPinnedEdgesWithoutSLA(t *testing.T) {
 	}
 
 	_, err = eng.Transition(ctx, engine.TransitionInput{
-		CaseID: reviewed.ID, To: "escalated", Actor: "system:scheduler", ExpectedVersion: reviewed.Version,
+		CaseID: reviewed.ID, To: "escalated", Caller: engine.Caller{Subject: "scheduler", Roles: []string{"system"}}, ExpectedVersion: reviewed.Version,
 	})
 	if !errors.Is(err, engine.ErrIllegalTransition) {
 		t.Fatalf("v2-only edge on v1 error = %v, want ErrIllegalTransition", err)
 	}
 	approved, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: reviewed.ID, To: "approved", Actor: "staff:tom", ExpectedVersion: reviewed.Version,
+		CaseID: reviewed.ID, To: "approved", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: reviewed.Version,
 	})
 	if err != nil {
 		t.Fatalf("v1 declared edge: %v", err)
@@ -316,13 +316,13 @@ func TestV2CaseResolvesConfiguredSLA(t *testing.T) {
 	ctx := context.Background()
 	eng := newTestEngine(t, fixedIDs("pinned-v2"))
 	created, err := eng.CreateCase(ctx, engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	reviewed, err := eng.Transition(ctx, engine.TransitionInput{
-		CaseID: created.ID, To: "under_review", Actor: "staff:tom", ExpectedVersion: created.Version,
+		CaseID: created.ID, To: "under_review", Caller: engine.Caller{Subject: "tom", Roles: []string{"staff"}}, ExpectedVersion: created.Version,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -341,7 +341,7 @@ func TestGeneratedOversizedCaseIDRejectedBeforeStoreMutation(t *testing.T) {
 	eng := newRecordingTestEngine(t, st, func() string { return strings.Repeat("c", 129) })
 
 	_, err := eng.CreateCase(context.Background(), engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 	})
 	if !errors.Is(err, engine.ErrInvalid) {
 		t.Fatalf("CreateCase() error = %v, want ErrInvalid", err)
@@ -357,7 +357,7 @@ func TestOversizedInvalidDataRejectedBySizeBeforeStoreMutation(t *testing.T) {
 	data := json.RawMessage(bytes.Repeat([]byte{'x'}, (64<<10)+1))
 
 	_, err := eng.CreateCase(context.Background(), engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane", Data: data,
+		Workflow: "building_permit", WorkflowVersion: 2, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}}, Data: data,
 	})
 	if !errors.Is(err, engine.ErrInvalid) {
 		t.Fatalf("CreateCase() error = %v, want ErrInvalid", err)
@@ -376,7 +376,7 @@ func TestPostCommitResolutionFailureUsesInjectedLogger(t *testing.T) {
 	eng := newPostCommitFailureEngine(t, reconciler, log.New(&logs, "", 0))
 
 	created, err := eng.CreateCase(context.Background(), engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 	})
 	if err != nil {
 		t.Fatalf("CreateCase() error = %v, want committed success", err)
@@ -410,7 +410,7 @@ func TestNilLoggerDoesNotUsePackageGlobalLogger(t *testing.T) {
 
 	eng := newPostCommitFailureEngine(t, &recordingReconciler{}, nil)
 	if _, err := eng.CreateCase(context.Background(), engine.CreateCaseInput{
-		Workflow: "building_permit", WorkflowVersion: 2, Actor: "applicant:jane",
+		Workflow: "building_permit", WorkflowVersion: 2, Caller: engine.Caller{Subject: "jane", Roles: []string{"applicant"}},
 	}); err != nil {
 		t.Fatal(err)
 	}

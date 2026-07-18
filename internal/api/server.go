@@ -81,8 +81,11 @@ func (s *Server) handleCreateCase(w http.ResponseWriter, r *http.Request) {
 	c, err := s.engine.CreateCase(r.Context(), engine.CreateCaseInput{
 		Workflow:        req.Workflow,
 		WorkflowVersion: version,
-		Actor:           principal.Actor,
-		Data:            req.Data,
+		Caller: engine.Caller{
+			Subject: principal.Subject,
+			Roles:   principal.Roles,
+		},
+		Data: req.Data,
 	})
 	if err != nil {
 		s.writeErr(w, err)
@@ -160,9 +163,12 @@ func (s *Server) handleTransition(w http.ResponseWriter, r *http.Request) {
 	}
 
 	c, err := s.engine.Transition(r.Context(), engine.TransitionInput{
-		CaseID:          r.PathValue("id"),
-		To:              req.To,
-		Actor:           principal.Actor,
+		CaseID: r.PathValue("id"),
+		To:     req.To,
+		Caller: engine.Caller{
+			Subject: principal.Subject,
+			Roles:   principal.Roles,
+		},
 		Reason:          req.Reason,
 		Data:            req.Data,
 		ExpectedVersion: req.ExpectedVersion,

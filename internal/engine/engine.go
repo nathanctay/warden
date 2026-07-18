@@ -66,7 +66,7 @@ type transition struct {
 type CreateCaseInput struct {
 	Workflow        string
 	WorkflowVersion int
-	Actor           string
+	Caller          Caller
 	Data            json.RawMessage
 }
 
@@ -77,10 +77,13 @@ type CreateCaseInput struct {
 type TransitionInput struct {
 	CaseID          string
 	To              string
-	Actor           string
+	Caller          Caller
 	Reason          string
 	Data            json.RawMessage
 	ExpectedVersion int
+	// system is set only by ApplySLABreach. It authorizes the in-process
+	// scheduler without exposing RoleSystem through Caller.
+	system bool
 }
 
 func New(s caseStore, defs []Definition, guards *GuardRegistry, ids IDGenerator, rec CommitReconciler, logger *log.Logger) (*Engine, error) {
@@ -182,13 +185,6 @@ func (e *Engine) CreateCase(ctx context.Context, in CreateCaseInput) (store.Case
 	if err := validateWorkflowName(in.Workflow); err != nil {
 		return store.Case{}, err
 	}
-	if err := validateActorReasonSizes(in.Actor, ""); err != nil {
-		return store.Case{}, err
-	}
-	actor, err := ParseActor(in.Actor)
-	if err != nil {
-		return store.Case{}, err
-	}
 	if err := validateDataSize(in.Data); err != nil {
 		return store.Case{}, err
 	}
@@ -203,8 +199,15 @@ func (e *Engine) CreateCase(ctx context.Context, in CreateCaseInput) (store.Case
 	if active := e.createActive[wf.name]; in.WorkflowVersion != active {
 		return store.Case{}, fmt.Errorf("engine: create %s: only active version %d may be used for new cases: %w", defKey(wf.name, wf.version), active, ErrInvalid)
 	}
-	if wf.createRequiresRole != "" && actor.Role != wf.createRequiresRole {
-		return store.Case{}, fmt.Errorf("engine: create %s: role %q: %w", defKey(wf.name, wf.version), actor.Role, ErrForbidden)
+	_, auditActor, err := authorize(in.Caller, requiredRoles(wf.createRequiresRole))
+	if err != nil {
+		if errors.Is(err, ErrForbidden) {
+			return store.Case{}, fmt.Errorf("engine: create %s: %w", defKey(wf.name, wf.version), ErrForbidden)
+		}
+		return store.Case{}, err
+	}
+	if err := validateActorSize(auditActor); err != nil {
+		return store.Case{}, err
 	}
 
 	id := e.ids()
@@ -221,7 +224,7 @@ func (e *Engine) CreateCase(ctx context.Context, in CreateCaseInput) (store.Case
 	}
 	ev := store.Event{
 		ToState: wf.initial,
-		Actor:   actor.Raw,
+		Actor:   auditActor,
 	}
 
 	created, err := e.store.CreateCase(ctx, c, ev)
@@ -242,11 +245,7 @@ func (e *Engine) Transition(ctx context.Context, in TransitionInput) (store.Case
 	if in.ExpectedVersion < 1 {
 		return store.Case{}, fmt.Errorf("engine: transition: %w", ErrInvalid)
 	}
-	if err := validateActorReasonSizes(in.Actor, in.Reason); err != nil {
-		return store.Case{}, err
-	}
-	actor, err := ParseActor(in.Actor)
-	if err != nil {
+	if err := validateReasonSize(in.Reason); err != nil {
 		return store.Case{}, err
 	}
 	if err := validateDataSize(in.Data); err != nil {
@@ -284,8 +283,15 @@ func (e *Engine) Transition(ctx context.Context, in TransitionInput) (store.Case
 	if !ok {
 		return store.Case{}, fmt.Errorf("engine: case %q: no transition %q → %q: %w", in.CaseID, current.State, in.To, ErrIllegalTransition)
 	}
-	if tr.requiresRole != "" && actor.Role != tr.requiresRole {
-		return store.Case{}, fmt.Errorf("engine: case %q: role %q: %w", in.CaseID, actor.Role, ErrForbidden)
+	authRole, auditActor, err := authorizeTransition(in, tr.requiresRole)
+	if err != nil {
+		if errors.Is(err, ErrForbidden) {
+			return store.Case{}, fmt.Errorf("engine: case %q: %w", in.CaseID, ErrForbidden)
+		}
+		return store.Case{}, err
+	}
+	if err := validateActorSize(auditActor); err != nil {
+		return store.Case{}, err
 	}
 
 	// Data is a full replace. Guarded transitions may not carry data — guards
@@ -295,14 +301,27 @@ func (e *Engine) Transition(ctx context.Context, in TransitionInput) (store.Case
 	}
 
 	if tr.guard != nil {
+		if in.system {
+			return store.Case{}, fmt.Errorf("engine: case %q: system transitions must not have guards: %w", in.CaseID, ErrInvalid)
+		}
+		roles, err := canonicalizeCallerRoles(in.Caller.Roles)
+		if err != nil {
+			return store.Case{}, err
+		}
+		subject, err := actor.CanonicalSubject(in.Caller.Subject)
+		if err != nil {
+			return store.Case{}, fmt.Errorf("engine: caller subject: %w", ErrInvalid)
+		}
 		currentForGuard := current
 		currentForGuard.Data = cloneJSON(current.Data)
 		ok, gerr := tr.guard(ctx, GuardContext{
-			Current:      currentForGuard,
-			ProposedData: cloneJSON(in.Data),
-			Actor:        actor,
-			To:           in.To,
-			Reason:       in.Reason,
+			Current:        currentForGuard,
+			ProposedData:   cloneJSON(in.Data),
+			Subject:        subject,
+			Roles:          roles,
+			AuthorizedRole: authRole,
+			To:             in.To,
+			Reason:         in.Reason,
 		})
 		if gerr != nil {
 			return store.Case{}, newOperationalError(
@@ -318,7 +337,7 @@ func (e *Engine) Transition(ctx context.Context, in TransitionInput) (store.Case
 	updated, err := e.store.AppendTransition(ctx, in.CaseID, current.Version, store.Event{
 		FromState: current.State,
 		ToState:   in.To,
-		Actor:     actor.Raw,
+		Actor:     auditActor,
 		Reason:    in.Reason,
 		Data:      in.Data,
 	})
@@ -409,10 +428,14 @@ func validateDataSize(data json.RawMessage) error {
 	return nil
 }
 
-func validateActorReasonSizes(actor, reason string) error {
-	if len(actor) > maxActorLen {
+func validateActorSize(auditActor string) error {
+	if len(auditActor) > maxActorLen {
 		return fmt.Errorf("engine: actor exceeds %d bytes: %w", maxActorLen, ErrInvalid)
 	}
+	return nil
+}
+
+func validateReasonSize(reason string) error {
 	if len(reason) > maxReasonLen {
 		return fmt.Errorf("engine: reason exceeds %d bytes: %w", maxReasonLen, ErrInvalid)
 	}

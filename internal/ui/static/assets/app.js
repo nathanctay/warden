@@ -48,7 +48,7 @@
   }
 
   let restoreCaseId = ""
-  let session = null // { username, actor } | null
+  let session = null // { username, subject, roles } | null
 
   function announce(msg) {
     els.announce.textContent = msg
@@ -166,13 +166,22 @@
     els.viewDetail.hidden = false
   }
 
+  function sessionFromBody(body) {
+    return {
+      username: body.username,
+      subject: body.subject,
+      roles: Array.isArray(body.roles) ? body.roles : [],
+    }
+  }
+
   function renderSession() {
     if (!session) {
       els.sessionLine.textContent = "Not signed in"
       els.logoutBtn.hidden = true
       return
     }
-    els.sessionLine.textContent = session.username + " · " + session.actor
+    const roles = session.roles.join(", ")
+    els.sessionLine.textContent = session.username + " · " + session.subject + (roles ? " · " + roles : "")
     els.logoutBtn.hidden = false
   }
 
@@ -215,7 +224,7 @@
       renderSession()
       return false
     }
-    session = { username: body.username, actor: body.actor }
+    session = sessionFromBody(body)
     renderSession()
     return true
   }
@@ -590,7 +599,7 @@
         announce("Sign in failed")
         return
       }
-      session = { username: body.username, actor: body.actor }
+      session = sessionFromBody(body)
       els.loginPassword.value = ""
       setStatus(els.loginStatus, "", null)
       renderSession()

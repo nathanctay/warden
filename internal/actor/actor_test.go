@@ -26,6 +26,9 @@ func TestReservedHTTPRole(t *testing.T) {
 	if !actor.ReservedHTTPRole(actor.RoleSystem) {
 		t.Fatal("system should be reserved")
 	}
+	if !actor.ReservedHTTPRole(actor.RoleUser) {
+		t.Fatal("user should be reserved")
+	}
 	if actor.ReservedHTTPRole("staff") {
 		t.Fatal("staff should not be reserved")
 	}

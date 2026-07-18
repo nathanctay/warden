@@ -151,13 +151,13 @@ func (s *SQLiteStore) now() time.Time {
 	return s.clock().UTC()
 }
 
-func (s *SQLiteStore) migrate(dir string) error {
-	type migrationFile struct {
-		name     string
-		body     []byte
-		checksum string
-	}
+type migrationFile struct {
+	name     string
+	body     []byte
+	checksum string
+}
 
+func (s *SQLiteStore) migrate(dir string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("store: begin migrations: %w", err)
@@ -180,7 +180,7 @@ func (s *SQLiteStore) migrate(dir string) error {
 		files = append(files, migrationFile{
 			name:     entry.Name(),
 			body:     body,
-			checksum: migrationChecksum(body),
+			checksum: migrationFileChecksum(entry.Name(), body),
 		})
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].name < files[j].name })
@@ -260,7 +260,7 @@ func (s *SQLiteStore) migrate(dir string) error {
 			continue
 		}
 
-		if _, err := tx.Exec(string(file.body)); err != nil {
+		if err := applyMigration(tx, file); err != nil {
 			return fmt.Errorf("store: apply migration %s: %w", file.name, err)
 		}
 		if _, err := tx.Exec(
@@ -277,6 +277,33 @@ func (s *SQLiteStore) migrate(dir string) error {
 		return fmt.Errorf("store: commit migrations: %w", err)
 	}
 	return nil
+}
+
+func applyMigration(tx *sql.Tx, file migrationFile) error {
+	switch file.name {
+	case "005_user_roles.sql":
+		return migrate005UserRoles(tx)
+	default:
+		_, err := tx.Exec(string(file.body))
+		return err
+	}
+}
+
+// ChecksumMigration returns the integrity checksum recorded for a migration file.
+// Go-backed migrations bind an immutable implementation version into the digest.
+func ChecksumMigration(name string, body []byte) string {
+	return migrationFileChecksum(name, body)
+}
+
+func migrationFileChecksum(name string, body []byte) string {
+	if impl, ok := goMigrationImplVersion(name); ok {
+		h := sha256.New()
+		h.Write(body)
+		h.Write([]byte{0})
+		h.Write([]byte(impl))
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	return migrationChecksum(body)
 }
 
 func migrationChecksum(body []byte) string {

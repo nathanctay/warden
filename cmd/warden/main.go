@@ -48,7 +48,7 @@ func run(ctx context.Context, args []string, logger *log.Logger) error {
 		case "help", "-h", "--help":
 			fmt.Fprintln(logger.Writer(), `usage:
   warden serve [flags]
-  warden user add --username NAME --actor role:id [--db PATH] [--password-file PATH]
+  warden user add --username NAME --subject SUBJECT --roles role1,role2 [--db PATH] [--password-file PATH]
   warden [flags]   (same as serve)`)
 			return nil
 		default:

@@ -17,7 +17,7 @@ import (
 
 func runUser(ctx context.Context, args []string, logger *log.Logger) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: warden user add --username NAME --actor role:id")
+		return fmt.Errorf("usage: warden user add --username NAME --subject SUBJECT --roles role1,role2")
 	}
 	switch args[0] {
 	case "add":
@@ -31,15 +31,20 @@ func runUserAdd(ctx context.Context, args []string, logger *log.Logger) error {
 	flags := flag.NewFlagSet("warden user add", flag.ContinueOnError)
 	flags.SetOutput(logger.Writer())
 	username := flags.String("username", "", "login username")
-	actor := flags.String("actor", "", "workflow actor role:id (e.g. applicant:jane)")
+	subject := flags.String("subject", "", "stable identity subject (e.g. jane)")
+	rolesCSV := flags.String("roles", "", "comma-separated roles (e.g. applicant,staff)")
 	dbPath := flags.String("db", "warden.db", "SQLite database path")
 	migrations := flags.String("migrations", "migrations", "SQL migrations directory")
 	passwordFile := flags.String("password-file", "", "read password from file (optional; otherwise prompt)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if *username == "" || *actor == "" {
-		return fmt.Errorf("--username and --actor are required")
+	if *username == "" || *subject == "" || *rolesCSV == "" {
+		return fmt.Errorf("--username, --subject, and --roles are required")
+	}
+	roles, err := auth.ParseRolesCSV(*rolesCSV)
+	if err != nil {
+		return err
 	}
 
 	password, err := readPassword(*passwordFile)
@@ -65,11 +70,11 @@ func runUserAdd(ctx context.Context, args []string, logger *log.Logger) error {
 	if err != nil {
 		return err
 	}
-	user, err := svc.CreateUser(ctx, *username, password, *actor)
+	user, err := svc.CreateUser(ctx, *username, password, *subject, roles)
 	if err != nil {
 		return err
 	}
-	logger.Printf("warden: created user %q actor=%s id=%s", user.Username, user.Actor, user.ID)
+	logger.Printf("warden: created user %q subject=%s roles=%s id=%s", user.Username, user.Subject, strings.Join(user.Roles, ","), user.ID)
 	return nil
 }
 
